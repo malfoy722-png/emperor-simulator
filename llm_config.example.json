@@ -1,0 +1,9 @@
+{
+    "enabled": true,
+    "api_key": "YOUR_MINIMAX_API_KEY_HERE",
+    "base_url": "https://api.minimaxi.com/v1",
+    "model": "MiniMax-M2.7",
+    "max_tokens": 2048,
+    "temperature": 0.8,
+    "timeout_seconds": 30
+}
