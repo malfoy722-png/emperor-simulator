@@ -38,13 +38,21 @@ def _normalize_gender(gender) -> str:
     return "男"  # 默认
 
 
-def generate_child_name(gender) -> str:
-    """根据性别随机生成名字。接受 Gender 枚举、'男'/'女'、'male'/'female'"""
+def generate_child_name(gender, used_names: list[str] = None) -> str:
+    """根据性别随机生成名字，避免与已用名字重复。"""
     g = _normalize_gender(gender)
-    if g == "男":
-        return random.choice(_PRINCE_NAMES)
-    else:
-        return random.choice(_PRINCESS_NAMES)
+    pool = _PRINCE_NAMES if g == "男" else _PRINCESS_NAMES
+    if used_names:
+        available = [n for n in pool if n not in used_names]
+        if available:
+            return random.choice(available)
+        # 名字池耗尽时，给原名加序号
+        base = random.choice(pool)
+        idx = 2
+        while f"{base}{idx}" in used_names:
+            idx += 1
+        return f"{base}{idx}"
+    return random.choice(pool)
 
 
 # ══════════════════════════════════════════════════════════════

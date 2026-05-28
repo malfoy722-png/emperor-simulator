@@ -24,6 +24,8 @@ class CharacterRole(Enum):
     PRINCE = "皇子"
     PRINCESS = "公主"
     EUNUCH = "太监"
+    REGIONAL_CIVIL = "地方文官"
+    REGIONAL_MILITARY = "地方武将"
 
 
 class GamePhase(Enum):
@@ -102,10 +104,17 @@ class Character:
     is_emperor: bool = False
     is_eunuch: bool = False
 
+    # 官职系统
+    rank: int = 3                       # 品级 1-9（1最高），0=无品级（后妃/皇族）
+    region: str = ""                    # 管辖区域（空=京官/后宫）
+    is_central_official: bool = True    # True=京官(参与朝堂), False=地方官
+
     # 后妃专用
     is_pregnant: bool = False
     pregnancy_rounds: int = 0           # 已怀孕回合数
     pregnancy_required: int = 4         # 需要怀孕的总回合数(3-5随机)
+    is_favored: bool = False            # 是否当前得宠
+    months_in_palace: int = 0           # 入宫月数
 
     # 皇子/公主专用
     parent_id: Optional[int] = None     # 母妃的 character_id
@@ -120,6 +129,10 @@ class Character:
     # 家族关联 ── 存储关联角色的 ID 列表
     family_connections: list[dict] = field(default_factory=list)
     # 格式: [{"character_id": 3, "relation": "父亲", "name": "沈衡"}, ...]
+
+    # 生成追踪
+    generated_by_ai: bool = False       # 是否由AI生成（False=规则兜底）
+    turn_created: int = 0               # 在第几回合被创建
 
     # AI 行为驱动参数
     ai_params: AIBehaviorParams = field(default_factory=AIBehaviorParams)
@@ -153,6 +166,18 @@ class Character:
 
 
 @dataclass
+class DialogueSession:
+    """管理一个多轮 AI 对话场景的会话状态，序列化为 JSON 存储"""
+    scene: str                          # "court" | "study_summon"
+    messages: list[dict] = field(default_factory=list)  # OpenAI chat 格式的对话历史
+    exchange_count: int = 0             # 已完成的来回对话轮数
+    participant_ids: list[int] = field(default_factory=list)  # 参与角色 ID
+    current_topic: str = ""             # 当前讨论议题简述
+    current_options: list[str] = field(default_factory=list)  # AI 生成的决策选项
+    resolved_decisions: list[dict] = field(default_factory=list)  # 已作出的裁决
+
+
+@dataclass
 class Faction:
     """派系"""
     id: int
@@ -172,6 +197,19 @@ class CharacterRelation:
     target_id: int
     relation_type: str                  # 'ally', 'enemy', 'family'
     strength: int = 50                  # 关系强度 0-100
+
+
+@dataclass
+class Region:
+    """区域／地方行省"""
+    id: int
+    name: str                           # 区域名（如"江南"、"西北"）
+    governor_id: int = 0                # 文官一把手 character_id
+    military_id: int = 0                # 武将一把手 character_id
+    tax_contribution: float = 0.0       # 本回合贡献税收
+    security_level: int = 50            # 治安 0-100
+    population: int = 100000            # 人口
+    prosperity: int = 50                # 繁荣度 0-100
 
 
 @dataclass
@@ -288,6 +326,11 @@ class GameState:
     current_dining_choice: Optional[int] = None
     current_sleeping_choice: Optional[int] = None  # None 表示独寝
     energy_used_this_study: int = 0     # 本回合御书房已消耗的精力
+
+    # AI 对话会话（JSON 序列化）
+    court_session_json: str = ""        # 朝堂对话会话
+    study_session_json: str = ""        # 御书房召见会话
+    round_context: str = ""             # 本回合各环节的上下文串联（累积文本）
 
 
 @dataclass

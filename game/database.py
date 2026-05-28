@@ -8,7 +8,7 @@ import json
 import os
 from typing import Optional
 from .models import (
-    Character, Faction, CharacterRelation, Treasury,
+    Character, Faction, CharacterRelation, Treasury, Region,
     Event, GameState, GlobalFact, AIBehaviorParams,
     Gender, CharacterRole, GamePhase, EventStatus,
     PaceMode
@@ -79,7 +79,14 @@ def init_db(db_path: str):
             speech_style TEXT DEFAULT '',
             facts_ledger TEXT DEFAULT '[]',
             memory_summary TEXT DEFAULT '[]',
-            threat_level_value REAL DEFAULT 0.0
+            threat_level_value REAL DEFAULT 0.0,
+            rank INTEGER DEFAULT 3,
+            region TEXT DEFAULT '',
+            is_central_official INTEGER DEFAULT 1,
+            is_favored INTEGER DEFAULT 0,
+            months_in_palace INTEGER DEFAULT 0,
+            generated_by_ai INTEGER DEFAULT 0,
+            turn_created INTEGER DEFAULT 0
         )
     ''')
 
@@ -190,6 +197,9 @@ def init_db(db_path: str):
     for col, default in [
         ("achievement_context", "'{}'"),
         ("game_over_narrative", "''"),
+        ("court_session_json", "''"),
+        ("study_session_json", "''"),
+        ("round_context", "''"),
     ]:
         try:
             c.execute(f"ALTER TABLE game_state ADD COLUMN {col} TEXT DEFAULT {default}")
@@ -215,6 +225,36 @@ def init_db(db_path: str):
         )
     ''')
 
+    # 对话日志表（每回合各环节的对话文本）
+    try:
+        c.execute('''
+            CREATE TABLE turn_dialogue_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                round_number INTEGER NOT NULL,
+                phase TEXT NOT NULL,
+                character_id INTEGER,
+                character_name TEXT DEFAULT '',
+                dialogue_text TEXT NOT NULL,
+                speaker_role TEXT NOT NULL
+            )
+        ''')
+    except sqlite3.OperationalError:
+        pass  # 表已存在（兼容旧数据库）
+
+    # 区域表
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS regions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            governor_id INTEGER DEFAULT 0,
+            military_id INTEGER DEFAULT 0,
+            tax_contribution REAL DEFAULT 0.0,
+            security_level INTEGER DEFAULT 50,
+            population INTEGER DEFAULT 100000,
+            prosperity INTEGER DEFAULT 50
+        )
+    ''')
+
     conn.commit()
     conn.close()
 
@@ -223,6 +263,14 @@ def init_db(db_path: str):
 
 def _row_to_character(row) -> Character:
     """将数据库行转为 Character 对象"""
+    def _col(key, default=None):
+        """安全读取列，兼容旧数据库缺少新列的情况"""
+        try:
+            val = row[key]
+            return val if val is not None else default
+        except (KeyError, IndexError):
+            return default
+
     return Character(
         id=row['id'],
         name=row['name'],
@@ -261,6 +309,13 @@ def _row_to_character(row) -> Character:
         facts_ledger=json.loads(row['facts_ledger']),
         memory_summary=json.loads(row['memory_summary']),
         threat_level_value=row['threat_level_value'],
+        rank=int(_col('rank', 3)),
+        region=str(_col('region', '')),
+        is_central_official=bool(_col('is_central_official', 1)),
+        is_favored=bool(_col('is_favored', 0)),
+        months_in_palace=int(_col('months_in_palace', 0)),
+        generated_by_ai=bool(_col('generated_by_ai', 0)),
+        turn_created=int(_col('turn_created', 0)),
     )
 
 
@@ -277,8 +332,11 @@ def insert_character(c: Character) -> int:
             faction_tendency, is_heir, birth_round,
             family_connections, core_goal, current_concerns,
             attitude_to_emperor, speech_style,
-            facts_ledger, memory_summary, threat_level_value
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            facts_ledger, memory_summary, threat_level_value,
+            rank, region, is_central_official,
+            is_favored, months_in_palace,
+            generated_by_ai, turn_created
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (
         c.name, c.gender.value, c.age, c.role.value,
         c.title, c.background, c.faction,
@@ -295,6 +353,9 @@ def insert_character(c: Character) -> int:
         json.dumps(c.facts_ledger, ensure_ascii=False),
         json.dumps(c.memory_summary, ensure_ascii=False),
         c.threat_level_value,
+        c.rank, c.region, int(c.is_central_official),
+        int(c.is_favored), c.months_in_palace,
+        int(c.generated_by_ai), c.turn_created,
     ))
     conn.commit()
     cid = cur.lastrowid
@@ -315,7 +376,10 @@ def update_character(c: Character):
             faction_tendency=?, is_heir=?, birth_round=?,
             family_connections=?, core_goal=?, current_concerns=?,
             attitude_to_emperor=?, speech_style=?,
-            facts_ledger=?, memory_summary=?, threat_level_value=?
+            facts_ledger=?, memory_summary=?, threat_level_value=?,
+            rank=?, region=?, is_central_official=?,
+            is_favored=?, months_in_palace=?,
+            generated_by_ai=?, turn_created=?
         WHERE id=?
     ''', (
         c.name, c.gender.value, c.age, c.role.value,
@@ -333,6 +397,9 @@ def update_character(c: Character):
         json.dumps(c.facts_ledger, ensure_ascii=False),
         json.dumps(c.memory_summary, ensure_ascii=False),
         c.threat_level_value,
+        c.rank, c.region, int(c.is_central_official),
+        int(c.is_favored), c.months_in_palace,
+        int(c.generated_by_ai), c.turn_created,
         c.id,
     ))
     conn.commit()
@@ -622,7 +689,10 @@ def save_game_state(state: GameState):
             current_sleeping_choice=?,
             energy_used_this_study=?,
             achievement_context=?,
-            game_over_narrative=?
+            game_over_narrative=?,
+            court_session_json=?,
+            study_session_json=?,
+            round_context=?
         WHERE id=1
     ''', (
         state.dynasty_name, state.emperor_name, state.era_name,
@@ -650,6 +720,9 @@ def save_game_state(state: GameState):
         state.energy_used_this_study,
         state.achievement_context,
         state.game_over_narrative,
+        state.court_session_json,
+        state.study_session_json,
+        state.round_context,
     ))
     conn.commit()
     conn.close()
@@ -698,6 +771,9 @@ def load_game_state() -> GameState:
         energy_used_this_study=row['energy_used_this_study'],
         achievement_context=row['achievement_context'] or '{}',
         game_over_narrative=row['game_over_narrative'] or '',
+        court_session_json=row['court_session_json'] or '',
+        study_session_json=row['study_session_json'] or '',
+        round_context=row['round_context'] or '',
     )
 
 
@@ -751,3 +827,164 @@ def get_round_history(limit: int = 10) -> list[dict]:
     ).fetchall()
     conn.close()
     return [{'round_number': r['round_number'], 'summary': r['summary']} for r in rows]
+
+
+def ensure_turn_dialogue_log_table():
+    """兼容旧存档：如果 turn_dialogue_log 表不存在则创建"""
+    conn = get_conn()
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS turn_dialogue_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            round_number INTEGER NOT NULL,
+            phase TEXT NOT NULL,
+            character_id INTEGER,
+            character_name TEXT DEFAULT '',
+            dialogue_text TEXT NOT NULL,
+            speaker_role TEXT NOT NULL
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+
+# ── 对话日志 ──────────────────────────────────────────────
+
+def insert_dialogue_log(round_number: int, phase: str, character_id: Optional[int],
+                        character_name: str, dialogue_text: str, speaker_role: str) -> int:
+    conn = get_conn()
+    cur = conn.execute('''
+        INSERT INTO turn_dialogue_log (round_number, phase, character_id,
+                                       character_name, dialogue_text, speaker_role)
+        VALUES (?, ?, ?, ?, ?, ?)
+    ''', (round_number, phase, character_id, character_name, dialogue_text, speaker_role))
+    conn.commit()
+    lid = cur.lastrowid
+    conn.close()
+    return lid
+
+
+def get_dialogue_logs_for_round(round_number: int) -> list[dict]:
+    conn = get_conn()
+    rows = conn.execute(
+        'SELECT * FROM turn_dialogue_log WHERE round_number=? ORDER BY id',
+        (round_number,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def clear_dialogue_logs_before_round(round_number: int):
+    conn = get_conn()
+    conn.execute('DELETE FROM turn_dialogue_log WHERE round_number < ?', (round_number,))
+    conn.commit()
+    conn.close()
+
+
+# ── 兼容迁移 ──────────────────────────────────────────────
+
+def ensure_character_new_columns():
+    """兼容旧存档：为 characters 表添加 2.0 新增列"""
+    new_cols = [
+        ("rank", "INTEGER DEFAULT 3"),
+        ("region", "TEXT DEFAULT ''"),
+        ("is_central_official", "INTEGER DEFAULT 1"),
+        ("is_favored", "INTEGER DEFAULT 0"),
+        ("months_in_palace", "INTEGER DEFAULT 0"),
+        ("generated_by_ai", "INTEGER DEFAULT 0"),
+        ("turn_created", "INTEGER DEFAULT 0"),
+    ]
+    conn = get_conn()
+    for col, col_type in new_cols:
+        try:
+            conn.execute(f"ALTER TABLE characters ADD COLUMN {col} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
+    conn.close()
+
+
+def ensure_regions_table():
+    """兼容旧存档：如果 regions 表不存在则创建"""
+    conn = get_conn()
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS regions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            governor_id INTEGER DEFAULT 0,
+            military_id INTEGER DEFAULT 0,
+            tax_contribution REAL DEFAULT 0.0,
+            security_level INTEGER DEFAULT 50,
+            population INTEGER DEFAULT 100000,
+            prosperity INTEGER DEFAULT 50
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+
+# ── 区域 CRUD ──────────────────────────────────────────────
+
+def _row_to_region(row) -> Region:
+    return Region(
+        id=row['id'],
+        name=row['name'],
+        governor_id=row['governor_id'],
+        military_id=row['military_id'],
+        tax_contribution=row['tax_contribution'],
+        security_level=row['security_level'],
+        population=row['population'],
+        prosperity=row['prosperity'],
+    )
+
+
+def insert_region(r: Region) -> int:
+    conn = get_conn()
+    cur = conn.execute('''
+        INSERT INTO regions (name, governor_id, military_id,
+                             tax_contribution, security_level,
+                             population, prosperity)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (r.name, r.governor_id, r.military_id,
+          r.tax_contribution, r.security_level,
+          r.population, r.prosperity))
+    conn.commit()
+    rid = cur.lastrowid
+    conn.close()
+    return rid
+
+
+def get_all_regions() -> list[Region]:
+    conn = get_conn()
+    rows = conn.execute('SELECT * FROM regions ORDER BY id').fetchall()
+    conn.close()
+    return [_row_to_region(r) for r in rows]
+
+
+def get_region(rid: int) -> Optional[Region]:
+    conn = get_conn()
+    row = conn.execute('SELECT * FROM regions WHERE id=?', (rid,)).fetchone()
+    conn.close()
+    return _row_to_region(row) if row else None
+
+
+def update_region(r: Region):
+    conn = get_conn()
+    conn.execute('''
+        UPDATE regions SET
+            name=?, governor_id=?, military_id=?,
+            tax_contribution=?, security_level=?,
+            population=?, prosperity=?
+        WHERE id=?
+    ''', (r.name, r.governor_id, r.military_id,
+          r.tax_contribution, r.security_level,
+          r.population, r.prosperity, r.id))
+    conn.commit()
+    conn.close()
+
+
+def delete_all_regions():
+    """清空区域表（用于新游戏）"""
+    conn = get_conn()
+    conn.execute('DELETE FROM regions')
+    conn.commit()
+    conn.close()

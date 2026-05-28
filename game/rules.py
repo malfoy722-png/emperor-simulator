@@ -87,38 +87,101 @@ def calculate_emperor_influence(state: GameState, factions: list[Faction]) -> in
 
 # ── 国库结算 ─────────────────────────────────────────────
 
-def process_treasury_settlement(state: GameState, characters: list[Character]) -> Treasury:
+def process_treasury_settlement(state: GameState, characters: list[Character],
+                                regions: list = None) -> Treasury:
     """
     每回合国库结算：计算收入、支出、净余额，更新国库余额
-    返回本回合的 Treasury 记录
+    返回本回合的 Treasury 记录。
+    regions: 区域列表，若提供则整合区域税收
     """
     t = Treasury(round_number=state.current_round)
 
-    # 收入调整：受当前局势波动
-    # 天灾影响（简化：每回合 5% 概率触发天灾导致农业税 -30%）
+    # 整合区域税收
+    if regions:
+        regional_total = 0
+        for r in regions:
+            regional_total += r.tax_contribution
+        # 区域税收替代基础农业+商业税
+        if regional_total > 0:
+            t.agriculture_tax = int(regional_total * 0.6)
+            t.commerce_tax = int(regional_total * 0.4)
+
+    # 天灾概率
     if random.random() < 0.05:
         t.agriculture_tax = int(t.agriculture_tax * 0.7)
 
-    # 边境影响（简化：边境不安时关税 -50%）
-    # 此处可根据实际游戏事件调整
-    t.customs_revenue = t.customs_revenue
-
-    # 情报投入从 game_state 读（需在调用前设置好）
-    t.intelligence_budget = 0  # 默认值，在 engine 中根据玩家选择覆盖
+    t.intelligence_budget = 0
 
     net = t.net_income
     new_balance = state.treasury_balance + net
 
-    # 更新国库余额
     state.treasury_balance = new_balance
 
-    # 检查连续亏空
     if net < 0:
         state.consecutive_deficit_rounds += 1
     else:
         state.consecutive_deficit_rounds = 0
 
     return t
+
+
+# ── 区域税收计算 ──────────────────────────────────────────
+
+def calculate_regional_tax(region, governor, military_official) -> float:
+    """
+    计算单个区域的本回合税收贡献。
+    governor: 地方文官 Character
+    military_official: 地方武将 Character
+    """
+    base_tax = region.population * 0.002  # 人均税基
+    gov_factor = (governor.ability if governor else 5) / 5.0
+    prosperity_factor = region.prosperity / 50.0
+    loyalty_factor = (governor.loyalty if governor else 50) / 100.0
+
+    tax = base_tax * gov_factor * prosperity_factor * loyalty_factor
+    return max(0, tax)
+
+
+def calculate_regional_security(region, military_official) -> int:
+    """
+    计算单个区域的本回合治安变化。
+    返回新的 security_level（会修改 region 对象）。
+    """
+    mil_ability = military_official.ability if military_official else 5
+    mil_loyalty = military_official.loyalty if military_official else 50
+
+    change = (mil_ability - 5) * 3 + random.randint(-5, 5)
+    # 忠诚度影响：低忠诚的武将可能纵容匪患
+    if mil_loyalty < 30:
+        change -= random.randint(3, 8)
+
+    region.security_level = max(0, min(100, region.security_level + change))
+    region.prosperity = max(0, min(100, region.prosperity + random.randint(-3, 3)))
+
+    return region.security_level
+
+
+def process_regional_settlement(regions: list, characters: list[Character]) -> list[str]:
+    """
+    每回合处理所有区域的税收和治安。
+    返回事件描述列表（用于密报/随机事件）。
+    """
+    events = []
+    char_map = {c.id: c for c in characters}
+
+    for r in regions:
+        gov = char_map.get(r.governor_id)
+        mil = char_map.get(r.military_id)
+        r.tax_contribution = calculate_regional_tax(r, gov, mil)
+        old_security = r.security_level
+        new_security = calculate_regional_security(r, mil)
+
+        if new_security < 30 and old_security >= 30:
+            events.append(f"⚠ {r.name}治安急剧恶化！（{old_security}→{new_security}）")
+        elif new_security < 20:
+            events.append(f"🚨 {r.name}匪患猖獗，几乎失控！治安仅余{new_security}。")
+
+    return events
 
 
 # ── 好感度/忠诚度变化 ────────────────────────────────────

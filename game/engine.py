@@ -5,16 +5,19 @@
 
 import json
 import random
+import re
 from typing import Optional
 from .models import (
-    Character, Faction, Treasury, Event, GameState, GlobalFact,
+    Character, Faction, Treasury, Event, GameState, GlobalFact, Region,
     Gender, CharacterRole, GamePhase, EventStatus, PaceMode,
+    DialogueSession,
 )
 from . import database as db
-from .init_data import create_initial_characters, create_initial_factions, create_initial_relations
+from .init_data import create_initial_characters, create_initial_factions, generate_relations
 from .rules import (
     calculate_threat_level, get_threat_warnings,
     process_treasury_settlement, advance_pregnancies,
+    process_regional_settlement,
     change_loyalty, change_affection, change_influence,
     apply_harem_court_linkage, apply_neglect_penalties,
     update_all_faction_powers, update_emperor_stats,
@@ -227,38 +230,19 @@ class GameEngine:
 
     def new_game(self, dynasty_name: str, emperor_name: str, era_name: str,
                  ambition: str, difficulty: str = "普通"):
-        """初始化新游戏：建库、插入初始数据。difficulty: '简单'/'普通'/'困难'"""
+        """初始化新游戏：AI 随机生成人物，建库、插入数据。difficulty: '简单'/'普通'/'困难'"""
 
         db.init_db("game_save.db")
 
-        # 难度修正系数
+        # 难度修正系数（国库单位：万两）
         diff_mods = {
-            "简单": {"loyalty": 10, "treasury": 500, "threat": -10, "affection": 10},
+            "简单": {"loyalty": 10, "treasury": 50, "threat": -10, "affection": 10},
             "普通": {"loyalty": 0, "treasury": 0, "threat": 0, "affection": 0},
-            "困难": {"loyalty": -10, "treasury": -500, "threat": 10, "affection": -5},
+            "困难": {"loyalty": -10, "treasury": -8, "threat": 10, "affection": -5},
         }
         mod = diff_mods.get(difficulty, diff_mods["普通"])
 
-        # 插入初始人物（应用难度修正）
-        characters = create_initial_characters()
-        for c in characters:
-            if c.role != CharacterRole.EMPEROR:
-                c.loyalty = max(0, min(100, c.loyalty + mod["loyalty"]))
-                c.affection = max(0, min(100, c.affection + mod["affection"]))
-                c.threat_level_value = max(0, c.threat_level_value + mod["threat"])
-            db.insert_character(c)
-
-        # 插入初始派系
-        factions = create_initial_factions()
-        for f in factions:
-            db.insert_faction(f)
-
-        # 插入初始关系
-        relations = create_initial_relations()
-        for r in relations:
-            db.insert_relation(r)
-
-        # 初始化游戏状态
+        # 初始化游戏状态（先生成 state 以便 prompt 使用）
         db.init_game_state_row()
         self.state = GameState(
             dynasty_name=dynasty_name,
@@ -266,9 +250,75 @@ class GameEngine:
             era_name=era_name,
             ambition=ambition,
             difficulty=difficulty,
-            treasury_balance=2000.0 + mod["treasury"],
+            treasury_balance=100000.0 + mod["treasury"] * 10000,
         )
         db.save_game_state(self.state)
+
+        # ── 批量生成人物 ─────────────────────────────────────
+        all_characters = []
+        all_names = []
+
+        llm_config = load_llm_config()
+        use_llm = llm_config and llm_config.enabled
+
+        if use_llm:
+            print("\n⏳ 正在生成天下人物，请耐心等待……\n")
+
+        # 批次1：京官 14 人
+        print("  生成京官（首辅、六部尚书、大学士、侍郎等）...")
+        central_chars = self._generate_character_batch("central", 14, 1, all_names)
+        all_characters.extend(central_chars)
+        all_names.extend(c.name for c in central_chars)
+        print(f"  ✓ 京官 {len(central_chars)} 人已就位")
+
+        # 批次2：地方官 12 人
+        print("  生成地方官（巡抚、总兵、知府等）...")
+        region_names_list = ["江南", "中原", "西北", "西南", "湖广", "山东", "巴蜀", "塞北"]
+        regional_chars = self._generate_character_batch(
+            "regional", 12, 100, all_names, region_names_list
+        )
+        all_characters.extend(regional_chars)
+        all_names.extend(c.name for c in regional_chars)
+        print(f"  ✓ 地方官 {len(regional_chars)} 人已就位")
+
+        # 批次3：后宫 + 太后 + 太监 8 人
+        print("  生成后宫与内廷（皇后、妃嫔、太后、太监）...")
+        harem_chars = self._generate_character_batch("harem", 8, 200, all_names)
+        all_characters.extend(harem_chars)
+        all_names.extend(c.name for c in harem_chars)
+        print(f"  ✓ 后宫/内廷 {len(harem_chars)} 人已就位")
+
+        # ── 插入所有人物 ─────────────────────────────────────
+        char_id_map = {}  # old_temp_id → real_db_id
+        for c in all_characters:
+            if c.role not in (CharacterRole.EMPEROR, CharacterRole.PRINCE, CharacterRole.PRINCESS):
+                c.loyalty = max(0, min(100, c.loyalty + mod["loyalty"]))
+                c.affection = max(0, min(100, c.affection + mod["affection"]))
+                c.threat_level_value = max(0, c.threat_level_value + mod["threat"])
+            real_id = db.insert_character(c)
+            char_id_map[c.id if c.id else 0] = real_id
+            c.id = real_id
+
+        # 修复 family_connections 中的 -1 占位符
+        self._fix_family_placeholders(all_characters)
+
+        # ── 派系：分配 member_ids ─────────────────────────────
+        factions = create_initial_factions()
+        faction_member_map = {}
+        for c in all_characters:
+            if c.faction:
+                faction_member_map.setdefault(c.faction, []).append(c.id)
+        for f in factions:
+            f.member_ids = faction_member_map.get(f.name, [])
+            db.insert_faction(f)
+
+        # ── 关系 ──────────────────────────────────────────────
+        relations = generate_relations(all_characters, factions)
+        for r in relations:
+            db.insert_relation(r)
+
+        # ── 区域 ──────────────────────────────────────────────
+        self._init_regions(regional_chars)
 
         # 添加初始全局事实
         db.add_global_fact(GlobalFact(
@@ -278,7 +328,6 @@ class GameEngine:
 
         # 记录初始国库
         t = Treasury(round_number=0)
-        t.net_income  # 不取这个值
         db.insert_treasury(t)
 
         # 初始化成就追踪上下文
@@ -286,9 +335,157 @@ class GameEngine:
         self.state.achievement_context = json.dumps(self.achievement_ctx, ensure_ascii=False)
         db.save_game_state(self.state)
 
+        print(f"\n  ✓ 共生成 {len(all_characters)} 名人物、{len(factions)} 个派系、{len(relations)} 条关系")
+        print("  ✓ 天下人物已就位，新朝正式开始！\n")
+
+    def _fix_family_placeholders(self, characters: list[Character]):
+        """修复 family_connections 中 character_id=-1 的占位符，尝试按姓名匹配"""
+        name_to_id = {c.name: c.id for c in characters}
+        for c in characters:
+            fixed = []
+            for fc in c.family_connections:
+                fid = fc.get("character_id", 0)
+                if fid == -1 or fid == 0:
+                    ref_name = fc.get("name", "")
+                    if ref_name and ref_name in name_to_id:
+                        fc["character_id"] = name_to_id[ref_name]
+                fixed.append(fc)
+            c.family_connections = fixed
+
+    def _init_regions(self, regional_chars: list[Character]):
+        """根据地方官分配初始化区域数据"""
+        region_names = ["江南", "中原", "西北", "西南", "湖广", "山东", "巴蜀", "塞北"]
+        # 按区域分组
+        region_civils = {}
+        region_militaries = {}
+        for c in regional_chars:
+            if c.region and c.region in region_names:
+                if c.role == CharacterRole.REGIONAL_CIVIL:
+                    region_civils.setdefault(c.region, []).append(c)
+                elif c.role == CharacterRole.REGIONAL_MILITARY:
+                    region_militaries.setdefault(c.region, []).append(c)
+
+        for rname in region_names:
+            civils = region_civils.get(rname, [])
+            militaries = region_militaries.get(rname, [])
+            region_obj = Region(
+                id=0,
+                name=rname,
+                governor_id=civils[0].id if civils else 0,
+                military_id=militaries[0].id if militaries else 0,
+                tax_contribution=0.0,
+                security_level=random.randint(35, 70),
+                population=random.randint(50000, 500000),
+                prosperity=random.randint(30, 70),
+            )
+            db.insert_region(region_obj)
+
+    def _generate_character_batch(self, batch_type: str, count: int,
+                                   start_id: int, existing_names: list[str] = None,
+                                   region_names: list[str] = None) -> list[Character]:
+        """
+        调用 LLM 批量生成人物。LLM 不可用时走兜底模板。
+        返回 Character 对象列表（id=0，由调用方 insert 后获得真实 ID）。
+        """
+        from .llm import build_character_generation_prompt, parse_character_batch_json
+        from .init_data import generate_fallback_characters
+
+        state = self.state
+        llm_config = load_llm_config()
+
+        if llm_config and llm_config.enabled:
+            try:
+                client = LLMClient(llm_config)
+                messages = build_character_generation_prompt(
+                    dynasty_name=state.dynasty_name,
+                    emperor_name=state.emperor_name,
+                    era_name=state.era_name,
+                    difficulty=state.difficulty,
+                    batch_type=batch_type,
+                    count=count,
+                    existing_names=existing_names,
+                    region_names=region_names,
+                )
+                result = client.chat_completion(messages, json_mode=True)
+                if result.success and result.text:
+                    raw_data = parse_character_batch_json(result.text)
+                    if raw_data and len(raw_data) >= count // 2:
+                        return self._dicts_to_characters(raw_data, batch_type)
+            except Exception:
+                pass
+
+        # 兜底
+        print(f"  ⚠ {batch_type} 批次 LLM 生成失败，使用规则兜底")
+        return generate_fallback_characters(count, batch_type, existing_names, start_id)
+
+    def _dicts_to_characters(self, data: list[dict], batch_type: str) -> list[Character]:
+        """将 LLM 返回的 dict 列表转为 Character 对象列表"""
+        from .models import AIBehaviorParams
+
+        characters = []
+        for d in data:
+            try:
+                gender_str = d.get("gender", "男")
+                gender = Gender.MALE if gender_str in ("男", "male", "Male") else Gender.FEMALE
+
+                role_str = d.get("role", "MINISTER")
+                try:
+                    role = CharacterRole(role_str)
+                except ValueError:
+                    role_map = {
+                        "MINISTER": CharacterRole.MINISTER,
+                        "REGIONAL_CIVIL": CharacterRole.REGIONAL_CIVIL,
+                        "REGIONAL_MILITARY": CharacterRole.REGIONAL_MILITARY,
+                        "EMPRESS": CharacterRole.EMPRESS,
+                        "CONSORT": CharacterRole.CONSORT,
+                        "EMPRESS_DOWAGER": CharacterRole.EMPRESS_DOWAGER,
+                        "EUNUCH": CharacterRole.EUNUCH,
+                    }
+                    role = role_map.get(role_str, CharacterRole.MINISTER)
+
+                characters.append(Character(
+                    id=0,
+                    name=d.get("name", "无名"),
+                    gender=gender,
+                    age=int(d.get("age", 35)),
+                    role=role,
+                    title=d.get("title", ""),
+                    background=d.get("background", ""),
+                    faction=d.get("faction", "清流派"),
+                    personality=d.get("personality", []),
+                    loyalty=max(0, min(100, int(d.get("loyalty", 50)))),
+                    affection=max(0, min(100, int(d.get("affection", 50)))),
+                    ability=max(1, min(10, int(d.get("ability", 5)))),
+                    influence=max(0, min(100, int(d.get("influence", 10)))),
+                    rank=int(d.get("rank", 3)),
+                    region=d.get("region", ""),
+                    is_central_official=bool(d.get("is_central_official", True)),
+                    is_favored=False,
+                    months_in_palace=0,
+                    generated_by_ai=True,
+                    turn_created=0,
+                    is_eunuch=(role == CharacterRole.EUNUCH),
+                    family_connections=d.get("family_connections", []),
+                    facts_ledger=d.get("facts_ledger", []),
+                    ai_params=AIBehaviorParams(
+                        core_goal=d.get("core_goal", "暂无"),
+                        current_concerns=d.get("current_concerns", "暂无"),
+                        attitude_to_emperor=d.get("attitude_to_emperor", "暂无"),
+                        speech_style=d.get("speech_style", "暂无"),
+                    ),
+                ))
+            except Exception:
+                continue
+
+        return characters
+
     def load_game(self) -> bool:
         """加载已有存档"""
         try:
+            # 兼容旧存档：自动创建缺失的表和列
+            db.ensure_turn_dialogue_log_table()
+            db.ensure_character_new_columns()
+            db.ensure_regions_table()
             self.state = db.load_game_state()
             if not self.state or self.state.game_over:
                 return False
@@ -321,8 +518,34 @@ class GameEngine:
     def get_all_factions(self) -> list[Faction]:
         return db.get_all_factions()
 
+    def get_regions(self) -> list[Region]:
+        return db.get_all_regions()
+
     def get_character(self, cid: int) -> Optional[Character]:
         return db.get_character(cid)
+
+    def get_treasury(self) -> Optional[object]:
+        """获取最近一次国库记录"""
+        return db.get_latest_treasury()
+
+    def set_intelligence_budget(self, amount: int):
+        """设置情报预算，更新最近一条国库记录"""
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE treasury SET intelligence_budget = ? WHERE id = (SELECT id FROM treasury ORDER BY round_number DESC LIMIT 1)",
+            (amount,)
+        )
+        conn.commit()
+        conn.close()
+
+    def get_character_by_name(self, name: str) -> Optional[Character]:
+        """按姓名模糊查找人物"""
+        chars = self.get_all_characters()
+        name_lower = name.strip().lower()
+        for c in chars:
+            if c.name.lower() == name_lower or name_lower in c.name.lower():
+                return c
+        return None
 
     # ── 回合开始 ──────────────────────────────────────────
 
@@ -341,12 +564,58 @@ class GameEngine:
         self.state.energy_used_this_study = 0
         self.state.deferred_events = []
 
+        # ── 统一事后推演：评估上回合所有对话的后果 ──
+        consequences = self._process_round_consequences()
+        consequence_narrative = consequences.get("narrative", "")
+
+        # ── 构建跨回合上下文 ──
+        # 1. 后果推演叙事（史官视角）
+        # 2. 上回合对话摘录（每段截60字、去重，最多5段）
+        # 3. 上回合随机事件
+        ctx_init = []
+        if consequence_narrative:
+            ctx_init.append(consequence_narrative)
+
+        # 对话摘录
+        prev_logs = db.get_dialogue_logs_for_round(self.state.current_round - 1)
+        seen_texts = set()
+        excerpt_count = 0
+        for log in prev_logs:
+            text = log.get("dialogue_text", "")
+            if not text or text in seen_texts:
+                continue
+            seen_texts.add(text)
+            short = text[:60] + "…" if len(text) > 60 else text
+            ctx_init.append(f"[{log.get('phase', '')}]{log.get('speaker_role', '')}：{short}")
+            excerpt_count += 1
+            if excerpt_count >= 5:
+                break
+
+        # 随机事件
+        try:
+            conn = db.get_conn()
+            events = conn.execute(
+                "SELECT description FROM events WHERE round_number=? AND event_type='random_event'",
+                (self.state.current_round - 1,)
+            ).fetchall()
+            for e in events:
+                ctx_init.append(e["description"])
+            conn.close()
+        except Exception:
+            pass
+        self.state.round_context = "；".join(ctx_init) if ctx_init else ""
+
         # 推进怀孕
         birth_data = advance_pregnancies(db.get_all_characters(alive_only=False))
+        # 收集已有子嗣名字，避免重名
+        all_chars = self.get_all_characters()
+        existing_names = [c.name for c in all_chars if c.role in (CharacterRole.PRINCE, CharacterRole.PRINCESS)]
+        used_names = list(existing_names)
         birth_descriptions = []  # 用于展示的文本
         for bd in birth_data:
             mother = bd["mother"]
-            child_name = generate_child_name(bd["gender"])
+            child_name = generate_child_name(bd["gender"], used_names)
+            used_names.append(child_name)
             child = create_newborn(
                 self.state.current_round, mother,
                 self.state.emperor_name, child_name, bd["gender"]
@@ -376,6 +645,9 @@ class GameEngine:
         # 生成密报
         intel = self._generate_intel_briefing()
 
+        # 检查是否触发中期事件（科举、选秀等）
+        mid_game_event = self._check_mid_game_events()
+
         # 检查是否触发里程碑事件
         milestone = self._check_milestone()
 
@@ -389,6 +661,9 @@ class GameEngine:
             "milestone": milestone,
             "has_urgent": has_urgent,
             "energy": self.state.emperor_energy,
+            "mid_game_event": mid_game_event,
+            "consequence_narrative": consequence_narrative,
+            "consequence_effects": consequences.get("effects_applied", []),
         }
 
     def _update_all_threat_levels(self):
@@ -436,6 +711,81 @@ class GameEngine:
             intel_items.append("今日无特别情报，朝野上下一切如常。")
 
         return intel_items
+
+    def _check_mid_game_events(self) -> Optional[dict]:
+        """
+        检查是否触发中期人物生成事件（科举、选秀等）。
+        返回 {"type": "exam"/"selection", "candidates": [...], "title": str} 或 None。
+        """
+        r = self.state.current_round
+
+        # 科举：第 6-10 回合，30% 概率触发
+        if 6 <= r <= 10 and random.random() < 0.30:
+            # 检查是否已触发过
+            facts = db.get_global_facts(limit=20)
+            for f in facts:
+                if "科举" in f.description:
+                    return None
+            return self._trigger_exam_event()
+
+        # 选秀：第 8-12 回合，25% 概率触发
+        if 8 <= r <= 12 and random.random() < 0.25:
+            facts = db.get_global_facts(limit=20)
+            for f in facts:
+                if "选秀" in f.description:
+                    return None
+            return self._trigger_selection_event()
+
+        return None
+
+    def _trigger_exam_event(self) -> dict:
+        """触发科举事件：生成 3-5 名进士候选人"""
+        from .init_data import generate_fallback_characters
+        existing = [c.name for c in self.get_all_characters()]
+        candidates = generate_fallback_characters(random.randint(3, 5), "central", existing, 500)
+
+        # 进士初始品级设为 7-9
+        for c in candidates:
+            c.rank = random.randint(7, 9)
+            c.title = "新科进士"
+            c.influence = random.randint(3, 10)
+            c.loyalty = random.randint(50, 70)
+            c.generated_by_ai = False
+
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description="科举放榜，新科进士名单揭晓。",
+        ))
+        return {
+            "type": "exam",
+            "title": "科举放榜",
+            "description": "三年一度的会试放榜，以下为新科进士。陛下可择贤录用，授其官职。",
+            "candidates": candidates,
+        }
+
+    def _trigger_selection_event(self) -> dict:
+        """触发选秀事件：生成 3-5 名秀女候选人"""
+        from .init_data import generate_fallback_characters, CONSORT_TITLES
+        existing = [c.name for c in self.get_all_characters()]
+        candidates = generate_fallback_characters(random.randint(3, 5), "harem", existing, 600)
+
+        for i, c in enumerate(candidates):
+            if c.role == CharacterRole.EMPRESS or c.role == CharacterRole.EMPRESS_DOWAGER:
+                c.role = CharacterRole.CONSORT
+            c.title = random.choice(CONSORT_TITLES[2:])  # 从低品级开始
+            c.influence = random.randint(5, 15)
+            c.generated_by_ai = False
+
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description="宫中选秀，各地秀女入京候选。",
+        ))
+        return {
+            "type": "selection",
+            "title": "宫中选秀",
+            "description": "各地秀女云集京师，以下为初选入围者。陛下可择其入宫。",
+            "candidates": candidates,
+        }
 
     def _check_milestone(self) -> Optional[str]:
         """
@@ -849,6 +1199,535 @@ class GameEngine:
             "decision": decision_text,
         }
 
+    # ── AI 朝堂对话 ──────────────────────────────────────────
+
+    def _get_court_session(self) -> Optional[dict]:
+        """从 state.court_session_json 反序列化朝堂会话"""
+        if not self.state.court_session_json:
+            return None
+        try:
+            return json.loads(self.state.court_session_json)
+        except (json.JSONDecodeError, TypeError):
+            return None
+
+    def _save_court_session(self, session: dict):
+        """序列化朝堂会话并写入 state"""
+        self.state.court_session_json = json.dumps(session, ensure_ascii=False, default=str)
+        db.save_game_state(self.state)
+
+    def _get_study_session(self) -> Optional[dict]:
+        """从 state.study_session_json 反序列化召见会话"""
+        if not self.state.study_session_json:
+            return None
+        try:
+            return json.loads(self.state.study_session_json)
+        except (json.JSONDecodeError, TypeError):
+            return None
+
+    def _save_study_session(self, session: dict):
+        """序列化召见会话并写入 state"""
+        self.state.study_session_json = json.dumps(session, ensure_ascii=False, default=str)
+        db.save_game_state(self.state)
+
+    def start_court_dialogue(self) -> Optional[dict]:
+        """
+        初始化朝堂 AI 对话。LLM 不可用时返回 None。
+        返回: {"dialogue": str, "ministers": [Character, ...]}
+        """
+        if self.llm_client is None or not self.llm_client.is_available():
+            return None
+
+        from .llm import build_court_opening_prompt, parse_structured_dialogue_output
+
+        # ── 收集近期真实事件作为议题 ──
+        real_topics = []
+        try:
+            conn = db.get_conn()
+            # 最近 5 条全局事实
+            facts = conn.execute(
+                "SELECT description FROM global_facts ORDER BY id DESC LIMIT 5"
+            ).fetchall()
+            for f in facts:
+                desc = f["description"]
+                if desc and "回合开始" not in desc:
+                    real_topics.append(desc)
+            # 上一回合结算时生成的随机事件
+            if self.state.current_round > 1:
+                events = conn.execute(
+                    "SELECT description, proposer_id FROM events WHERE round_number=? AND event_type='random_event'",
+                    (self.state.current_round - 1,)
+                ).fetchall()
+                for e in events:
+                    real_topics.append(e["description"])
+            conn.close()
+        except Exception:
+            pass
+
+        # 选择大臣（平稳期 ≥ 3 回合时削减至 2 人）
+        ministers = [c for c in self.get_all_characters()
+                     if c.role == CharacterRole.MINISTER and c.is_alive]
+        if not ministers:
+            return None
+        is_calm = self.state.rounds_without_incident >= 3
+        max_ministers = 2 if is_calm else 4
+        selected = random.sample(ministers, min(random.randint(2, max_ministers), len(ministers)))
+
+        # 为每位大臣分配议题：优先使用真实事件
+        ministers_data = []
+        topics = []
+        urgent_topics = ["边防军费告急", "地方民变", "天灾赈灾", "官员贪腐", "河工失修"]
+        routine_topics = ["科举取士", "赋税调整", "人事任免", "礼仪祭祀", "地方政务"]
+
+        # 将真实事件分给大臣（每人至少一个真实事件如果有的话）
+        real_idx = 0
+        for m in selected:
+            if real_idx < len(real_topics):
+                topic = real_topics[real_idx]
+                real_idx += 1
+            elif m.threat_level_value >= 50:
+                topic = random.choice(urgent_topics)
+            else:
+                topic = random.choice(routine_topics + urgent_topics)
+            ministers_data.append({"minister": m, "topic": topic})
+            topics.append(f"{m.display_name}：{topic}")
+
+        # 剩余未分配的真实事件作为"朝议事项"追加
+        if real_idx < len(real_topics):
+            topics.append("── 以下为近期朝中大事 ──")
+            for t in real_topics[real_idx:]:
+                topics.append(f"★ {t}")
+
+        # 调用 LLM 生成开幕（平稳期降低 token 消耗）
+        messages = build_court_opening_prompt(ministers_data, self.state, topics)
+        max_tok = min(self.llm_client.config.max_tokens, 1024) if is_calm else self.llm_client.config.max_tokens
+        result = self.llm_client.chat_completion(messages,
+                                                   max_tokens=max_tok,
+                                                   temperature=self.llm_client.config.temperature)
+
+        if not result.success:
+            return None
+
+        parsed = parse_structured_dialogue_output(result.text)
+
+        # 记录 AI 朝堂开幕叙事到日志
+        self._log_dialogue("court", None, "", parsed["dialogue"], "narrator")
+
+        # 创建会话
+        session = {
+            "scene": "court",
+            "messages": messages + [{"role": "assistant", "content": result.text}],
+            "exchange_count": 0,
+            "participant_ids": [m.id for m in selected],
+            "current_topic": "",
+            "current_options": parsed.get("options", []),
+            "resolved_decisions": [],
+        }
+        self._save_court_session(session)
+
+        return {
+            "dialogue": parsed["dialogue"],
+            "ministers": selected,
+        }
+
+    def continue_court_dialogue(self, player_input: str) -> dict:
+        """
+        处理玩家在朝堂上的自由发言。
+        返回: {"dialogue": str, "effects_applied": list[str], "options": list[str]}
+        """
+        session = self._get_court_session()
+        if session is None:
+            return {"dialogue": "（朝会已结束）", "effects_applied": [], "options": []}
+
+        from .llm import build_court_turn_prompt, parse_structured_dialogue_output
+
+        ministers = [c for c in self.get_all_characters()
+                     if c.id in session.get("participant_ids", [])]
+
+        messages = build_court_turn_prompt(session, player_input, self.state, ministers)
+        result = self.llm_client.chat_completion(messages,
+                                                   max_tokens=self.llm_client.config.max_tokens,
+                                                   temperature=self.llm_client.config.temperature)
+
+        if not result.success:
+            return {
+                "dialogue": "（大臣们面面相觑，无人应答。\n"
+                            "  注：AI 朝堂演算暂时不可用，可在下一轮发言重试。）",
+                "effects_applied": [], "options": []
+            }
+
+        parsed = parse_structured_dialogue_output(result.text)
+
+        # 记录 AI 朝堂叙事到日志
+        self._log_dialogue("court", None, "", parsed["dialogue"], "narrator")
+
+        # 更新会话状态
+        session["messages"] = messages + [{"role": "assistant", "content": result.text}]
+        session["exchange_count"] = session.get("exchange_count", 0) + 1
+        session["current_options"] = parsed.get("options", [])
+
+        # 仅提取 facts 写入全局事实（数值效果将由回合后统一推演）
+        effects = parsed.get("effects", {})
+        if effects:
+            self._record_facts(effects)
+
+        self._save_court_session(session)
+
+        return {
+            "dialogue": parsed["dialogue"],
+            "effects_applied": [],
+            "options": parsed.get("options", []),
+        }
+
+    def select_court_option(self, option_index: int) -> dict:
+        """
+        玩家选择了 AI 生成的某个决策选项。
+        返回: {"dialogue": str, "effects_applied": list[str], "decision_recorded": str}
+        """
+        session = self._get_court_session()
+        if session is None:
+            return {"dialogue": "（朝会已结束）", "effects_applied": [], "decision_recorded": ""}
+
+        from .llm import build_court_option_prompt, parse_structured_dialogue_output
+
+        ministers = [c for c in self.get_all_characters()
+                     if c.id in session.get("participant_ids", [])]
+
+        messages = build_court_option_prompt(session, option_index, self.state, ministers)
+        result = self.llm_client.chat_completion(messages,
+                                                   max_tokens=self.llm_client.config.max_tokens,
+                                                   temperature=self.llm_client.config.temperature)
+
+        if not result.success:
+            return {"dialogue": "（大臣们领旨，各自记下。）", "effects_applied": [], "decision_recorded": ""}
+
+        parsed = parse_structured_dialogue_output(result.text)
+
+        # 记录决策
+        options = session.get("current_options", [])
+        chosen = options[option_index] if option_index < len(options) else f"选项{option_index + 1}"
+        session["resolved_decisions"].append({
+            "decision": chosen,
+            "effects": parsed.get("effects", {}),
+        })
+
+        # 仅提取 facts 写入全局事实（数值效果将由回合后统一推演）
+        effects = parsed.get("effects", {})
+        if effects:
+            self._record_facts(effects)
+
+        # 更新会话：重置选项和计数，准备下一议题
+        session["messages"] = messages + [{"role": "assistant", "content": result.text}]
+        session["exchange_count"] = 0
+        session["current_options"] = []
+        session["current_topic"] = ""
+
+        self._save_court_session(session)
+
+        return {
+            "dialogue": parsed["dialogue"],
+            "effects_applied": [],
+            "decision_recorded": chosen,
+        }
+
+    def end_court_dialogue(self) -> dict:
+        """
+        结束朝堂对话，汇总决议并创建事件记录。
+        同时自动生成上下文摘要追加到 round_context。
+        """
+        session = self._get_court_session()
+        total = 0
+        ctx_parts = []
+
+        decisions = []
+        if session:
+            resolved = session.get("resolved_decisions", [])
+            for rd in resolved:
+                total += 1
+                decision = rd.get("decision", "朝堂决议")
+                decisions.append(decision)
+                ctx_parts.append(f"朝堂上皇帝{decision}")
+                try:
+                    conn = db.get_conn()
+                    conn.execute('''
+                        INSERT INTO events (round_number, phase, event_type, proposer_id,
+                                           description, player_decision, status, urgency)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (
+                        self.state.current_round,
+                        GamePhase.MORNING_COURT.value,
+                        "court_report",
+                        None,
+                        decision,
+                        decision,
+                        EventStatus.DECIDED.value,
+                        "普通",
+                    ))
+                    conn.commit()
+                    conn.close()
+                except Exception:
+                    pass
+
+            if ctx_parts:
+                self.append_round_context("；".join(ctx_parts))
+
+            self.state.court_session_json = ""
+            db.save_game_state(self.state)
+
+        return {"total_decisions": total, "events_created": total, "decisions": decisions}
+
+    def append_round_context(self, text: str):
+        """向本回合上下文追加一段小结，用于串联各环节的 AI 对话"""
+        if self.state.round_context:
+            self.state.round_context += "\n" + text
+        else:
+            self.state.round_context = text
+        db.save_game_state(self.state)
+
+    def clear_round_context(self):
+        """新回合开始时清空上下文"""
+        self.state.round_context = ""
+        db.save_game_state(self.state)
+
+    def _log_dialogue(self, phase: str, character_id: Optional[int],
+                      character_name: str, text: str, speaker_role: str):
+        """保存一条对话到永久日志"""
+        if not text or not text.strip():
+            return
+        try:
+            db.insert_dialogue_log(
+                round_number=self.state.current_round,
+                phase=phase,
+                character_id=character_id,
+                character_name=character_name,
+                dialogue_text=text.strip(),
+                speaker_role=speaker_role,
+            )
+        except Exception:
+            pass  # 日志写入失败绝不崩溃
+
+    def log_phase_dialogue(self, phase: str, character_id: Optional[int],
+                           character_name: str, text: str, speaker_role: str):
+        """公开的对话日志接口，供 main.py 调用"""
+        self._log_dialogue(phase, character_id, character_name, text, speaker_role)
+
+    def _record_facts(self, effects: dict):
+        """从 effects 字典中提取 new_facts，写入 global_facts 表"""
+        facts = effects.get("new_facts", [])
+        if not facts:
+            return
+        try:
+            conn = db.get_conn()
+            for fact in facts:
+                conn.execute(
+                    "INSERT INTO global_facts (round_number, description) VALUES (?, ?)",
+                    (self.state.current_round, fact)
+                )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass  # 事实记录失败不崩溃
+
+    def _process_round_consequences(self) -> dict:
+        """
+        统一事后推演：收集上一回合所有 AI 对话，由 LLM 统一判定后果。
+        在 start_round() 中调用（首回合跳过）。
+        返回 {"narrative": str, "effects_applied": list[str]}
+        """
+        prev_round = self.state.current_round - 1
+        if prev_round < 1:
+            return {"narrative": "", "effects_applied": []}
+
+        # 读取上回合对话日志
+        logs = db.get_dialogue_logs_for_round(prev_round)
+        if not logs:
+            return {"narrative": "", "effects_applied": []}
+
+        # 读取上回合结算摘要
+        summaries = db.get_round_history(limit=1)
+        settlement = ""
+        if summaries and summaries[0]["round_number"] == prev_round:
+            settlement = summaries[0]["summary"]
+
+        # 尝试 LLM 推演
+        narrative = ""
+        effects_applied = []
+        if self.llm_client and self.llm_client.is_available():
+            from .llm import build_consequences_prompt, parse_consequences_output
+            messages = build_consequences_prompt(
+                logs, settlement, self.state, self.get_all_characters()
+            )
+            result = self.llm_client.chat_completion(
+                messages,
+                max_tokens=self.llm_client.config.max_tokens,
+                temperature=self.llm_client.config.temperature,
+            )
+            if result.success:
+                parsed = parse_consequences_output(result.text)
+                narrative = parsed.get("narrative", "")
+                effects = parsed.get("effects", {})
+                if effects:
+                    effects = self._validate_effects(effects)
+                    effects_applied = self._apply_dialogue_effects(
+                        effects, self.get_all_characters()
+                    )
+            else:
+                narrative, effects_applied = self._fallback_consequences(logs)
+        else:
+            narrative, effects_applied = self._fallback_consequences(logs)
+
+        # 清理 5 回合前的旧日志
+        if self.state.current_round > 5:
+            db.clear_dialogue_logs_before_round(self.state.current_round - 5)
+
+        return {"narrative": narrative, "effects_applied": effects_applied}
+
+    def _fallback_consequences(self, logs: list[dict]) -> tuple[str, list[str]]:
+        """
+        规则引擎兜底：当 LLM 不可用时，用简单规则计算后果。
+        """
+        applied = []
+        chars = {c.id: c for c in self.get_all_characters()}
+        seen_phases = set()
+        affected_chars = {}  # char_id -> (loyalty_delta, affection_delta)
+
+        for log in logs:
+            cid = log.get("character_id")
+            phase = log.get("phase", "")
+            seen_phases.add(phase)
+            if cid and cid in chars:
+                if cid not in affected_chars:
+                    affected_chars[cid] = [0, 0]
+                # 用膳 +3 好感
+                if phase == "dining":
+                    affected_chars[cid][1] += 3
+                # 就寝 +5 好感
+                elif phase == "sleeping":
+                    affected_chars[cid][1] += 5
+
+        # 朝堂参与：每个参与的大臣 +1 忠诚
+        if "court" in seen_phases:
+            court_participants = set()
+            for log in logs:
+                if log["phase"] == "court" and log.get("character_id"):
+                    court_participants.add(log["character_id"])
+            for cid in court_participants:
+                if cid in chars:
+                    if cid not in affected_chars:
+                        affected_chars[cid] = [0, 0]
+                    affected_chars[cid][0] += 1
+
+        # 应用累积变化
+        for cid, (l_delta, a_delta) in affected_chars.items():
+            c = chars[cid]
+            if l_delta:
+                change_loyalty(c, l_delta, "一日言行之后果推演")
+                applied.append(f"忠诚度 {c.name} {'+' if l_delta > 0 else ''}{l_delta}")
+            if a_delta:
+                change_affection(c, a_delta, "一日言行之后果推演")
+                applied.append(f"好感度 {c.name} {'+' if a_delta > 0 else ''}{a_delta}")
+
+        narrative = ""
+        phase_labels = {"court": "朝堂议事", "summon": "召见大臣", "dining": "共进晚膳", "sleeping": "就寝"}
+        parts = [phase_labels.get(p, p) for p in seen_phases if p in phase_labels]
+        if parts:
+            narrative = f"是日，{'，'.join(parts)}。"
+        return narrative, applied
+
+    def _validate_effects(self, effects: dict) -> dict:
+        """
+        对 AI 生成的 effects 做合理性验证：
+        - loyalty/affection 单次变化不超过 ±30
+        - influence 单次变化不超过 ±10
+        - treasury 单次变化不超过 ±1000
+        """
+        for key in ["loyalty_changes", "affection_changes"]:
+            for name in list(effects.get(key, {}).keys()):
+                delta = effects[key][name]
+                if abs(delta) > 30:
+                    effects[key][name] = 30 if delta > 0 else -30
+
+        for name in list(effects.get("influence_changes", {}).keys()):
+            delta = effects["influence_changes"][name]
+            if abs(delta) > 10:
+                effects["influence_changes"][name] = 10 if delta > 0 else -10
+
+        for name in list(effects.get("faction_power_changes", {}).keys()):
+            delta = effects["faction_power_changes"][name]
+            if abs(delta) > 10:
+                effects["faction_power_changes"][name] = 10 if delta > 0 else -10
+
+        td = effects.get("treasury_delta", 0)
+        if abs(td) > 1000:
+            effects["treasury_delta"] = 1000 if td > 0 else -1000
+
+        return effects
+
+    def _find_character_by_name(self, name: str, characters: list) -> Optional[Character]:
+        """按姓名查找角色"""
+        for c in characters:
+            if c.name == name:
+                return c
+        # 尝试模糊匹配（名字包含关系）
+        for c in characters:
+            if name in c.name or c.name in name:
+                return c
+        return None
+
+    def _apply_dialogue_effects(self, effects: dict, characters: list) -> list[str]:
+        """将 parsed effects 应用到游戏状态。返回人类可读的效果描述列表。"""
+        applied = []
+
+        # loyalty_changes
+        for name, delta in effects.get("loyalty_changes", {}).items():
+            char = self._find_character_by_name(name, characters)
+            if char:
+                char.loyalty = max(0, min(100, char.loyalty + delta))
+                db.update_character(char)
+                applied.append(f"  {name} 忠诚度 {delta:+d}")
+
+        # affection_changes
+        for name, delta in effects.get("affection_changes", {}).items():
+            char = self._find_character_by_name(name, characters)
+            if char:
+                char.affection = max(0, min(100, char.affection + delta))
+                db.update_character(char)
+                applied.append(f"  {name} 好感度 {delta:+d}")
+
+        # influence_changes
+        for name, delta in effects.get("influence_changes", {}).items():
+            char = self._find_character_by_name(name, characters)
+            if char:
+                char.influence = max(1, min(100, char.influence + delta))
+                db.update_character(char)
+                applied.append(f"  {name} 势力值 {delta:+d}")
+
+        # faction_power_changes
+        for faction_name, delta in effects.get("faction_power_changes", {}).items():
+            factions = self.get_all_factions()
+            for f in factions:
+                if f.name == faction_name:
+                    f.power_value = max(0, min(100, f.power_value + delta))
+                    db.update_faction(f)
+                    applied.append(f"  {faction_name} 派系力量 {delta:+d}")
+                    break
+
+        # treasury_delta
+        td = effects.get("treasury_delta", 0)
+        if td != 0:
+            self.state.treasury_balance += td
+            applied.append(f"  国库 {td:+d}两")
+
+        # new_facts
+        for fact in effects.get("new_facts", []):
+            try:
+                gf = GlobalFact(id=0, round_number=self.state.current_round, description=fact)
+                db.add_global_fact(gf)
+            except Exception:
+                pass
+
+        db.save_game_state(self.state)
+        return applied
+
     # ── 御书房环节 ──────────────────────────────────────────
 
     def get_study_options(self) -> dict:
@@ -1011,6 +1890,441 @@ class GameEngine:
         self.state.energy_used_this_study = used
         db.save_game_state(self.state)
         return True
+
+    # ── 反制措施 ────────────────────────────────────────────
+
+    def get_countermeasure_targets(self) -> list:
+        """返回威胁等级 ≥ 30 的人物列表，按威胁降序排列"""
+        chars = self.get_all_characters()
+        threats = [c for c in chars
+                   if c.threat_level_value >= 30 and c.is_alive]
+        threats.sort(key=lambda c: c.threat_level_value, reverse=True)
+        return threats
+
+    def execute_countermeasure(self, action: str, target_id: int) -> dict:
+        """
+        执行反制措施操作。返回 {"success": bool, "message": str, "cost": int}
+        """
+        target = self.get_character(target_id)
+        if target is None:
+            return {"success": False, "message": "查无此人。", "cost": 0}
+
+        all_chars = self.get_all_characters()
+        changes = []  # 记录变化，供日志使用
+
+        if action == "guard":
+            if self.state.treasury_balance < 100:
+                return {"success": False, "message": f"国库不足100两，无法拨付禁军赏银。（当前余额：{self.state.treasury_balance:.0f}两）", "cost": 0}
+            self.state.treasury_balance -= 100
+            self.state.imperial_guard_loyalty = min(100, self.state.imperial_guard_loyalty + 20)
+            db.save_game_state(self.state)
+            self._log_dialogue("countermeasure", None, "",
+                f"皇帝拨银百两犒赏禁军，禁军将士感念皇恩，忠诚度提升至{self.state.imperial_guard_loyalty}。", "史官")
+            return {"success": True, "message": f"已拨银百两犒赏禁军。禁军忠诚度 +20（当前 {self.state.imperial_guard_loyalty}）", "cost": 100}
+
+        if action == "surveillance":
+            if self.state.treasury_balance < 50:
+                return {"success": False, "message": f"国库不足50两，无法安排密探。（当前余额：{self.state.treasury_balance:.0f}两）", "cost": 0}
+            self.state.treasury_balance -= 50
+            target.threat_level_value = max(0, target.threat_level_value - 15)
+            db.add_global_fact(GlobalFact(
+                id=0, round_number=self.state.current_round,
+                description=f"皇帝派密探暗中监视{target.name}，已掌握部分动向。",
+            ))
+            db.update_character(target)
+            db.save_game_state(self.state)
+            self._log_dialogue("countermeasure", target.id, target.name,
+                f"皇帝密派东厂番子监视{target.name}，查其行踪往来。{target.name}似乎有所察觉，行事收敛了许多。", "史官")
+            return {"success": True, "message": f"已派密探监视{target.name}。威胁值 -15（当前 {target.threat_level_value:.0f}）", "cost": 50}
+
+        if action == "demote":
+            target.influence = max(1, target.influence - 30)
+            change_affection(target, -20, "明升暗降，实权被削")
+            db.update_character(target)
+            # 同派系盟友好感 -10
+            for c in all_chars:
+                if c.id != target.id and c.faction == target.faction and c.is_alive:
+                    change_affection(c, -10, f"因{target.name}遭明升暗降而对皇帝心生警惕")
+            db.save_game_state(self.state)
+            self._log_dialogue("countermeasure", target.id, target.name,
+                f"皇帝下旨，将{target.name}明升暗降，调任虚职。{target.name}虽官阶更高，却再无实权，同派之人亦感唇亡齿寒。", "史官")
+            return {"success": True, "message": f"已将{target.name}明升暗降。势力 -30，好感 -20。同派系盟友好感 -10。", "cost": 0}
+
+        if action == "arrest":
+            if self.state.emperor_influence <= target.influence:
+                return {"success": False, "message": f"皇帝势力（{self.state.emperor_influence}）不足以压制{target.name}（势力{target.influence}），强行逮捕恐激起兵变。", "cost": 0}
+            target.threat_level_value = 0
+            target.influence = max(1, target.influence - 50)
+            old_loyalty = target.loyalty
+            target.loyalty = 0
+            target.is_alive = False
+            db.update_character(target)
+            self.state.emperor_prestige = max(0, self.state.emperor_prestige - 5)
+            # 同派系集体惩罚
+            for c in all_chars:
+                if c.id != target.id and c.faction == target.faction and c.is_alive:
+                    change_loyalty(c, -15, f"因{target.name}被逮捕审讯而对皇帝心生恐惧")
+                    change_affection(c, -10, f"因{target.name}被逮捕审讯而对皇帝心生不满")
+            db.save_game_state(self.state)
+            self._log_dialogue("countermeasure", target.id, target.name,
+                f"皇帝降旨，将{target.name}下狱审讯。锦衣卫连夜抄家，搜出罪证若干。{target.name}昔日同党人人自危，朝堂为之震动。皇帝威望稍损。", "史官")
+            return {"success": True, "message": f"已将{target.name}逮捕审讯。威胁归零，势力 -50，忠诚归零。皇帝威望 -5。同派系忠诚 -15、好感 -10。", "cost": 0}
+
+        return {"success": False, "message": f"未知操作：{action}", "cost": 0}
+
+    # ── 人事任免（升贬） ────────────────────────────────────
+
+    def get_promotable_officials(self) -> list[Character]:
+        """返回可晋升/贬黜的京官列表（按品级排序）"""
+        chars = self.get_all_characters()
+        officials = [c for c in chars
+                     if c.role == CharacterRole.MINISTER and c.is_alive]
+        officials.sort(key=lambda c: c.rank)
+        return officials
+
+    def promote_character(self, cid: int) -> dict:
+        """
+        晋升一名京官。
+        品级 -1（最低到 1），换更高官职，势力 +10，忠诚 +10。
+        返回 {"success": bool, "message": str}
+        """
+        target = self.get_character(cid)
+        if not target or target.role != CharacterRole.MINISTER:
+            return {"success": False, "message": "目标不是京官，无法晋升。"}
+        if target.rank <= 1:
+            return {"success": False, "message": f"{target.name}已是一品大员，位极人臣，无法再升。"}
+
+        from .init_data import CENTRAL_POSTS
+        old_rank = target.rank
+        new_rank = max(1, old_rank - 1)
+        # 找对应该品级的最高职位
+        new_title = target.title
+        for post in CENTRAL_POSTS:
+            if post["rank"] == new_rank:
+                new_title = post["title"]
+                break
+        if new_title == target.title:
+            new_title = f"升{new_title}"
+
+        target.rank = new_rank
+        target.title = new_title
+        target.influence = min(100, target.influence + 10)
+        target.loyalty = min(100, target.loyalty + 10)
+        db.update_character(target)
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description=f"皇帝下旨，擢升{target.name}为{new_title}。",
+        ))
+        self._log_dialogue("promotion", target.id, target.name,
+            f"皇帝颁旨：{target.name}擢升为{new_title}，朝野皆以为得人。", "史官")
+        return {"success": True,
+                "message": f"已擢升{target.name}为{new_title}（{old_rank}品→{new_rank}品）。势力 +10，忠诚 +10。"}
+
+    def demote_character(self, cid: int) -> dict:
+        """
+        贬黜一名京官。
+        品级 +1（最高到 9），换更低官职，势力 -20，忠诚 -20，好感 -15。
+        若贬黜的是尚书(rank=2)，从下级选一人补缺。
+        返回 {"success": bool, "message": str}
+        """
+        target = self.get_character(cid)
+        if not target or target.role != CharacterRole.MINISTER:
+            return {"success": False, "message": "目标不是京官，无法贬黜。"}
+        if target.rank >= 9:
+            return {"success": False, "message": f"{target.name}已是九品末官，再贬就要革职为民了。"}
+
+        from .init_data import CENTRAL_POSTS
+        old_rank = target.rank
+        old_title = target.title
+        new_rank = min(9, old_rank + 1)
+        new_title = f"降为{new_rank}品"
+        for post in CENTRAL_POSTS:
+            if post["rank"] == new_rank:
+                new_title = post["title"]
+                break
+
+        target.rank = new_rank
+        target.title = new_title
+        target.influence = max(1, target.influence - 20)
+        target.loyalty = max(0, target.loyalty - 20)
+        target.affection = max(0, target.affection - 15)
+        db.update_character(target)
+
+        supplement_msg = ""
+        # 若是六部尚书（rank=2 的核心职位）被贬，自动补缺
+        if old_rank == 2 and old_title in [p["title"] for p in CENTRAL_POSTS if p["rank"] == 2]:
+            candidates = [c for c in self.get_all_characters()
+                          if c.role == CharacterRole.MINISTER and c.is_alive
+                          and c.id != target.id and c.rank in (2, 3, 4)]
+            if candidates:
+                candidates.sort(key=lambda c: (c.rank, -(c.ability)))
+                successor = candidates[0]
+                successor.rank = 2
+                successor.title = old_title
+                successor.influence = min(100, successor.influence + 15)
+                successor.loyalty = min(100, successor.loyalty + 10)
+                db.update_character(successor)
+                supplement_msg = f"\n  {successor.name} 接任 {old_title}。"
+                db.add_global_fact(GlobalFact(
+                    id=0, round_number=self.state.current_round,
+                    description=f"{successor.name}接替{target.name}出任{old_title}。",
+                ))
+                self._log_dialogue("promotion", successor.id, successor.name,
+                    f"因{target.name}被贬，{successor.name}补缺升任{old_title}。", "史官")
+
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description=f"皇帝下旨，将{target.name}由{old_title}贬为{new_title}。",
+        ))
+        self._log_dialogue("promotion", target.id, target.name,
+            f"皇帝降旨：{target.name}由{old_title}贬为{new_title}，朝野议论纷纷。{supplement_msg}", "史官")
+        return {"success": True,
+                "message": f"已将{target.name}由{old_title}贬为{new_title}（{old_rank}品→{new_rank}品）。势力 -20，忠诚 -20，好感 -15。{supplement_msg}"}
+
+    # ── 后宫管理 ────────────────────────────────────
+
+    def get_harem_members(self) -> list[Character]:
+        """返回所有后宫成员（皇后+妃嫔+太后）"""
+        chars = self.get_all_characters()
+        harem_roles = (CharacterRole.EMPRESS, CharacterRole.CONSORT, CharacterRole.EMPRESS_DOWAGER)
+        return [c for c in chars if c.role in harem_roles and c.is_alive]
+
+    def depose_empress(self, cid: int) -> dict:
+        """废后：降为妃嫔，势力-30，好感-50，家族忠诚-20，皇帝威望-10"""
+        target = self.get_character(cid)
+        if not target or target.role != CharacterRole.EMPRESS:
+            return {"success": False, "message": "目标不是皇后，无法废后。"}
+
+        from .init_data import CONSORT_TITLES
+        old_title = target.title
+        target.role = CharacterRole.CONSORT
+        target.title = random.choice(CONSORT_TITLES[1:])  # 降到妃以下
+        target.influence = max(1, target.influence - 30)
+        target.affection = max(0, target.affection - 50)
+        target.loyalty = max(0, target.loyalty - 20)
+        db.update_character(target)
+
+        # 家族惩罚
+        all_chars = self.get_all_characters()
+        for fc in target.family_connections:
+            relative_id = fc.get("character_id", 0)
+            relative = self.get_character(relative_id) if relative_id else None
+            if relative and relative.is_alive:
+                relative.loyalty = max(0, relative.loyalty - 20)
+                relative.affection = max(0, relative.affection - 20)
+                db.update_character(relative)
+                self._log_dialogue("harem", relative.id, relative.name,
+                    f"因{target.name}被废，{relative.name}在朝中地位受到动摇。", "史官")
+
+        self.state.emperor_prestige = max(0, self.state.emperor_prestige - 10)
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description=f"皇帝下诏废后，{target.name}由{old_title}降为{target.title}。朝野震动。",
+        ))
+        db.save_game_state(self.state)
+        self._log_dialogue("harem", target.id, target.name,
+            f"皇帝降诏废后，{target.name}由{old_title}降为{target.title}，六宫哗然。皇帝威望受损。", "史官")
+        return {"success": True, "message": f"已废后。{target.name}降为{target.title}。势力-30，好感-50。皇帝威望-10。家族忠诚/好感-20。"}
+
+    def install_empress(self, cid: int) -> dict:
+        """立后：从妃嫔中选一人立为皇后"""
+        target = self.get_character(cid)
+        if not target or target.role != CharacterRole.CONSORT:
+            return {"success": False, "message": "目标不是妃嫔，无法立后。"}
+
+        # 如果已有皇后，先废
+        empresses = [c for c in self.get_all_characters()
+                     if c.role == CharacterRole.EMPRESS and c.is_alive]
+        for e in empresses:
+            e.role = CharacterRole.CONSORT
+            e.title = random.choice(["贵妃", "妃"])
+            db.update_character(e)
+
+        target.role = CharacterRole.EMPRESS
+        target.title = "皇后"
+        target.influence = min(100, target.influence + 20)
+        target.affection = min(100, target.affection + 20)
+        target.loyalty = min(100, target.loyalty + 10)
+        db.update_character(target)
+
+        # 家族受益
+        for fc in target.family_connections:
+            relative_id = fc.get("character_id", 0)
+            relative = self.get_character(relative_id) if relative_id else None
+            if relative and relative.is_alive:
+                relative.loyalty = min(100, relative.loyalty + 15)
+                relative.influence = min(100, relative.influence + 10)
+                db.update_character(relative)
+
+        self.state.emperor_prestige = min(100, self.state.emperor_prestige + 5)
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description=f"皇帝册立{target.name}为新皇后。",
+        ))
+        db.save_game_state(self.state)
+        self._log_dialogue("harem", target.id, target.name,
+            f"皇帝颁诏册立{target.name}为皇后，母仪天下。朝野称贺。", "史官")
+        msg = f"已册立{target.name}为皇后。势力+20，好感+20。皇帝威望+5。"
+        if empresses:
+            msg += f"（前皇后{','.join(e.name for e in empresses)}已降为妃嫔）"
+        return {"success": True, "message": msg}
+
+    def take_consort(self, cid: int) -> dict:
+        """纳妃：将一名已有角色纳入后宫（或新生成一个）"""
+        target = self.get_character(cid)
+        if not target:
+            return {"success": False, "message": "查无此人。"}
+        if target.role in (CharacterRole.EMPRESS, CharacterRole.CONSORT):
+            return {"success": False, "message": f"{target.name}已是后宫之人。"}
+        if target.role not in (CharacterRole.REGIONAL_CIVIL, CharacterRole.REGIONAL_MILITARY,
+                                CharacterRole.MINISTER, CharacterRole.EUNUCH):
+            return {"success": False, "message": "此人身份不适合纳入后宫。"}
+
+        from .init_data import CONSORT_TITLES
+        target.role = CharacterRole.CONSORT
+        target.title = random.choice(CONSORT_TITLES[2:])  # 从嫔开始
+        target.rank = 0
+        target.is_central_official = False
+        target.months_in_palace = 0
+        target.affection = max(0, min(100, target.affection + 30))
+        db.update_character(target)
+        db.add_global_fact(GlobalFact(
+            id=0, round_number=self.state.current_round,
+            description=f"皇帝纳{target.name}入后宫，封为{target.title}。",
+        ))
+        self._log_dialogue("harem", target.id, target.name,
+            f"皇帝降旨纳{target.name}入宫，封为{target.title}。宫中又多了一位新主。", "史官")
+        return {"success": True, "message": f"已将{target.name}纳入后宫，封为{target.title}。好感+30。"}
+
+    # ── AI 召见多轮对话 ────────────────────────────────────
+
+    def start_summon_dialogue(self, character_id: int) -> Optional[dict]:
+        """
+        开始御书房多轮召见对话。
+        LLM 不可用时返回 None。
+        """
+        if self.llm_client is None or not self.llm_client.is_available():
+            return None
+
+        c = self.get_character(character_id)
+        if c is None:
+            return None
+
+        from .llm import build_summon_start_prompt
+
+        messages = build_summon_start_prompt(c, self.state)
+        result = self.llm_client.chat_completion(messages,
+                                                   max_tokens=self.llm_client.config.max_tokens,
+                                                   temperature=self.llm_client.config.temperature)
+
+        if not result.success:
+            return None
+
+        # 创建会话
+        session = {
+            "scene": "study_summon",
+            "messages": messages + [{"role": "assistant", "content": result.text}],
+            "exchange_count": 0,
+            "participant_ids": [character_id],
+            "current_topic": "",
+            "current_options": [],
+            "resolved_decisions": [],
+        }
+        self._save_study_session(session)
+
+        # 过滤可能的 <think> 标签
+        import re
+        dialogue = re.sub(r"<think>.*?</think>", "", result.text, flags=re.DOTALL).strip()
+
+        self._log_dialogue("summon", c.id, c.name, dialogue, c.name)
+
+        return {"dialogue": dialogue, "character": c}
+
+    def continue_summon_dialogue(self, player_input: str) -> dict:
+        """御书房召见的继续对话"""
+        session = self._get_study_session()
+        if session is None:
+            return {"dialogue": "（召见已结束）", "effects_applied": []}
+
+        from .llm import build_summon_continue_prompt
+
+        messages = build_summon_continue_prompt(session, None, self.state, player_input)
+        result = self.llm_client.chat_completion(messages,
+                                                   max_tokens=self.llm_client.config.max_tokens,
+                                                   temperature=self.llm_client.config.temperature)
+
+        if not result.success:
+            return {"dialogue": "（此人微微躬身，似乎有所思，但未多言。）", "effects_applied": []}
+
+        import re
+        dialogue = re.sub(r"<think>.*?</think>", "", result.text, flags=re.DOTALL).strip()
+
+        # 记录对话日志
+        participant_ids = session.get("participant_ids", [])
+        if participant_ids:
+            c = self.get_character(participant_ids[0])
+            if c:
+                self._log_dialogue("summon", c.id, c.name, player_input, "皇帝")
+                self._log_dialogue("summon", c.id, c.name, dialogue, c.name)
+
+        session["messages"] = messages + [{"role": "assistant", "content": result.text}]
+        session["exchange_count"] = session.get("exchange_count", 0) + 1
+        self._save_study_session(session)
+
+        return {"dialogue": dialogue, "effects_applied": []}
+
+    def end_summon_dialogue(self) -> dict:
+        """结束召见对话"""
+        session = self._get_study_session()
+        farewell = ""
+
+        if session and self.llm_client and self.llm_client.is_available():
+            # 让 AI 生成告退语
+            messages = list(session.get("messages", []))
+            messages.append({
+                "role": "user",
+                "content": "皇帝示意你可以告退了。请以你的身份说一句告退的话，1句话即可。"
+            })
+            result = self.llm_client.chat_completion(messages,
+                                                       max_tokens=256,
+                                                       temperature=self.llm_client.config.temperature)
+            if result.success:
+                import re
+                farewell = re.sub(r"<think>.*?</think>", "", result.text, flags=re.DOTALL).strip()
+
+                # 记录告退语
+                participant_ids = session.get("participant_ids", [])
+                if participant_ids:
+                    c = self.get_character(participant_ids[0])
+                    if c and farewell:
+                        self._log_dialogue("summon", c.id, c.name, farewell, c.name)
+
+            # 记录召见事实
+            try:
+                conn = db.get_conn()
+                conn.execute('''
+                    INSERT INTO events (round_number, phase, event_type, proposer_id,
+                                       description, player_decision, status, urgency)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    self.state.current_round,
+                    GamePhase.IMPERIAL_STUDY.value,
+                    "private_request",
+                    session.get("participant_ids", [0])[0] if session.get("participant_ids") else None,
+                    "皇帝召见",
+                    "",
+                    EventStatus.DECIDED.value,
+                    "普通",
+                ))
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+        self.state.study_session_json = ""
+        db.save_game_state(self.state)
+
+        return {"dialogue": farewell}
 
     # ── 用膳环节 ──────────────────────────────────────────
 
@@ -1257,8 +2571,20 @@ class GameEngine:
             "game_over": False,
         }
 
-        # 1. 国库结算
-        t = process_treasury_settlement(self.state, characters)
+        # 1. 区域结算（税收+治安）
+        regions = db.get_all_regions()
+        if regions:
+            regional_events = process_regional_settlement(regions, characters)
+            for r in regions:
+                db.update_region(r)
+            for evt in regional_events:
+                db.add_global_fact(GlobalFact(
+                    id=0, round_number=self.state.current_round,
+                    description=evt,
+                ))
+
+        # 2. 国库结算
+        t = process_treasury_settlement(self.state, characters, regions)
         t.id = db.insert_treasury(t)
         results["treasury"] = {
             "income": t.total_income,
@@ -1329,6 +2655,15 @@ class GameEngine:
             re.id = db.insert_event(re)
         results["random_events"] = random_events
 
+        # 4.7. 平稳期计数（用于渐降策略）
+        has_incident = bool(random_events) or any(
+            "高度" in t.get("level", "") for t in results.get("threat_updates", [])
+        )
+        if has_incident:
+            self.state.rounds_without_incident = 0
+        else:
+            self.state.rounds_without_incident += 1
+
         # 5. 皇帝属性更新
         update_emperor_stats(self.state, factions)
         results["emperor_stats"] = {
@@ -1377,7 +2712,7 @@ class GameEngine:
                 results["prince_competition"] = competition
 
         # 8. 生成回合总结
-        results["summary"] = self._generate_round_summary(results)
+        results["summary"] = self._generate_compact_summary(results)
 
         # 9. 检查游戏结束条件
         results["game_over"] = self._check_game_over(results)
@@ -1531,6 +2866,60 @@ class GameEngine:
             lines.append("")
             for a in results["aging"]:
                 lines.append(f"  ⚠ {a}")
+
+        return "\n".join(lines)
+
+    def _generate_compact_summary(self, results: dict) -> str:
+        """简化版回合总结：仅显示关键变化"""
+        lines = [f"—— 第{self.state.current_round}回合纪要 ——", ""]
+
+        # 国库（仅异常时显示）
+        t = results["treasury"]
+        if t["balance"] < 0:
+            lines.append(f"⚠ 国库告急！存银仅{t['balance']:.0f}两，已入不敷出。")
+        elif t["status"] != "充盈":
+            lines.append(f"国库存银{t['balance']:.0f}两（{t['status']}）。")
+        else:
+            lines.append(f"国库存银{t['balance']:.0f}两，国库充盈。")
+
+        # 高威胁（仅 ≥50）
+        high_threats = [t for t in results.get("threat_updates", [])
+                        if any(w in t.get("level", "") for w in ("高度", "中度"))]
+        if high_threats:
+            lines.append("")
+            lines.append("⚠ 朝堂暗流：")
+            for t_upd in high_threats:
+                lines.append(f"  · {t_upd['name']}——{t_upd['warning']}")
+
+        # 后宫动态
+        if results.get("linkage_updates"):
+            lines.append("")
+            for l in results["linkage_updates"]:
+                lines.append(f"· {l}")
+
+        # 生育
+        if results.get("births"):
+            lines.append("")
+            lines.append("✦ 后宫喜讯：")
+            for b in results["births"]:
+                lines.append(f"  {b}")
+
+        # 皇子成年
+        if results.get("adult_princes"):
+            lines.append("")
+            for a in results["adult_princes"]:
+                lines.append(f"✦ {a}")
+
+        # 随机事件
+        if results.get("random_events"):
+            lines.append("")
+            for re in results["random_events"]:
+                lines.append(f"⚡ {re.description}")
+
+        # 衰老
+        if results.get("aging"):
+            for a in results["aging"]:
+                lines.append(f"⚠ {a}")
 
         return "\n".join(lines)
 

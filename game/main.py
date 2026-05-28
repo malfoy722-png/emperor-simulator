@@ -9,7 +9,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from game.engine import GameEngine
-from game.models import EventStatus, PaceMode, CharacterRole
+from game.models import EventStatus, PaceMode, CharacterRole, GlobalFact
 from game import database as db
 from game.ambition import check_ambition_progress, update_counters_after_settlement
 from game.children import get_prince_display_info, get_education_options
@@ -114,9 +114,9 @@ def setup_new_game(engine: GameEngine):
 
     # 选择难度
     print_subheader("—— 选择难度 ——")
-    print("  [1] 简单 —— 初始忠诚+10，国库+500两，威胁-10（推荐新手）")
-    print("  [2] 普通 —— 标准开局（推荐）")
-    print("  [3] 困难 —— 初始忠诚-10，国库-500两，威胁+10（挑战）")
+    print("  [1] 简单 —— 初始忠诚+10，国库60万两，威胁-10（推荐新手）")
+    print("  [2] 普通 —— 标准开局，国库10万两（推荐）")
+    print("  [3] 困难 —— 初始忠诚-10，国库2万两，威胁+10（挑战）")
 
     while True:
         diff_choice = input_prompt("请选择（1-3，回车=2）：").strip()
@@ -142,34 +142,59 @@ def setup_new_game(engine: GameEngine):
 
 
 def show_character_cards(engine: GameEngine):
-    """展示初始人物卡"""
+    """展示初始人物卡（动态生成版本）"""
     characters = engine.get_all_characters()
 
-    print_header("—— 人物卡展示 ——")
+    print_header("—— 天下人物 ——")
 
-    # 分批展示
-    batches = [
-        ("【第一批：朝堂重臣】", ["首辅大学士", "兵部尚书", "大学士", "吏部尚书",
-                              "户部尚书", "礼部尚书", "工部尚书"]),
-        ("【第二批：后宫】", ["太后", "皇后", "德妃", "贤妃"]),
-        ("【第三批：内廷】", ["司礼监掌印太监"]),
-    ]
+    # 京官（按品级排序）
+    ministers = sorted(
+        [c for c in characters if c.role == CharacterRole.MINISTER and c.is_alive],
+        key=lambda c: c.rank
+    )
+    if ministers:
+        print_subheader(f"【京官（{len(ministers)}人）】")
+        for c in ministers[:12]:  # 展示核心12人
+            print(f"  {c.display_name}（{c.age}岁） [{c.faction}] 品{c.rank}")
+            print(f"    忠{c.loyalty} 好{c.affection} 能{c.ability} 势{c.influence} "
+                  f"| {'、'.join(c.personality[:2])}")
+            if c.family_connections:
+                fam = "、".join(f"{x['relation']}:{x['name']}" for x in c.family_connections[:2])
+                print(f"    亲族：{fam}")
+        if len(ministers) > 12:
+            print(f"  ... 还有 {len(ministers) - 12} 位京官")
 
-    for batch_title, titles in batches:
-        print_subheader(batch_title)
-        for c in characters:
-            if any(t in c.title for t in titles) or c.title in titles:
-                print(f"  {c.display_name}")
-                print(f"    年龄：{c.age} | 派系：{c.faction}")
-                print(f"    性格：{'、'.join(c.personality)}")
-                print(f"    忠诚度：{c.loyalty} | 好感度：{c.affection} "
-                      f"| 能力值：{c.ability} | 势力值：{c.influence}")
-                if c.family_connections:
-                    family = "、".join(
-                        f"{conn['relation']}：{conn['name']}" for conn in c.family_connections
-                    )
-                    print(f"    家族关联：{family}")
-                print()
+    # 后宫
+    harem = [c for c in characters if c.role in (CharacterRole.EMPRESS, CharacterRole.CONSORT,
+              CharacterRole.EMPRESS_DOWAGER) and c.is_alive]
+    if harem:
+        print_subheader(f"【后宫（{len(harem)}人）】")
+        for c in harem[:10]:
+            role_tag = "皇后" if c.role == CharacterRole.EMPRESS else \
+                       "太后" if c.role == CharacterRole.EMPRESS_DOWAGER else c.title
+            print(f"  {c.name} | {role_tag} | {c.age}岁 | [{c.faction}] "
+                  f"忠{c.loyalty} 好{c.affection}")
+
+    # 太监
+    eunuchs = [c for c in characters if c.role == CharacterRole.EUNUCH and c.is_alive]
+    if eunuchs:
+        print_subheader(f"【内廷】")
+        for c in eunuchs:
+            print(f"  {c.display_name} | {c.age}岁 | 忠{c.loyalty} 能{c.ability}")
+
+    # 地方官摘要
+    regional = [c for c in characters if c.role in (CharacterRole.REGIONAL_CIVIL,
+                CharacterRole.REGIONAL_MILITARY) and c.is_alive]
+    if regional:
+        print_subheader(f"【地方官员（{len(regional)}人）】")
+        regions = engine.get_regions()
+        for r in regions[:6]:
+            gov = next((c for c in regional if c.id == r.governor_id), None)
+            mil = next((c for c in regional if c.id == r.military_id), None)
+            g_str = gov.name if gov else "空缺"
+            m_str = mil.name if mil else "空缺"
+            print(f"  {r.name}: 文{g_str} / 武{m_str} | 人口{r.population} 治安{r.security_level}")
+    print()
 
 
 # ── 节奏控制 ─────────────────────────────────────────────
@@ -256,16 +281,48 @@ def main_loop(engine: GameEngine):
 
         print_header(f"第 {round_info['round_number']} 回合")
 
+        # 志向提示
+        state = engine.get_state()
+        if state.ambition:
+            from game.ambition import check_ambition_progress
+            chars = engine.get_all_characters()
+            factions = engine.get_all_factions()
+            ap = check_ambition_progress(state, chars, factions)
+            first_line = ap.summary.split("\n")[0] if ap.summary else ""
+            if first_line:
+                print(f"  {YELLOW}🎯 {first_line}{RESET}\n")
+
         # 晨间密报
         print_subheader("晨间密报")
         print("（执事太监王忠低声禀报……）\n")
         for item in round_info["intel_briefing"]:
             print(f"  {item}")
+        # 将密报内容加入上下文，供后续环节 AI 引用
+        if round_info["intel_briefing"]:
+            engine.append_round_context("晨间密报：" + "；".join(
+                i for i in round_info["intel_briefing"] if i and not i.startswith("（")
+            ))
 
         if round_info["births"]:
             print()
             for birth in round_info["births"]:
                 print_success(f"  ✦ {birth}")
+
+        # 昨日回顾（统一推演后果）
+        if round_info.get("consequence_narrative"):
+            print()
+            print_subheader("昨日回顾")
+            print(f"{CYAN}{round_info['consequence_narrative']}{RESET}")
+            effects = round_info.get("consequence_effects", [])
+            if effects:
+                print()
+                for e in effects:
+                    if "✦" in e or "怀孕" in e:
+                        print_success(f"  ✦ {e}")
+                    elif "⚠" in e or "威胁" in e:
+                        print_warning(f"  ⚠ {e}")
+                    else:
+                        print(f"  · {e}")
 
         if round_info["milestone"]:
             print()
@@ -273,6 +330,51 @@ def main_loop(engine: GameEngine):
             for line in round_info["milestone"].split("\n"):
                 print_warning(f"║ {line}" + " " * (57 - len(line)) + "║")
             print_warning("╚" + "═" * 58 + "╝")
+
+        # 中期事件：科举/选秀
+        mid_event = round_info.get("mid_game_event")
+        if mid_event:
+            print()
+            print_header(f"—— {mid_event['title']} ——")
+            print(f"\n{mid_event['description']}\n")
+            candidates = mid_event["candidates"]
+            for i, c in enumerate(candidates):
+                role_tag = "秀女" if mid_event["type"] == "selection" else "进士"
+                print(f"  [{i+1}] {c.name} | {c.age}岁 | {role_tag} "
+                      f"| 能{c.ability} | {c.background}")
+
+            if mid_event["type"] == "exam":
+                print(f"\n  输入编号录用（空格分隔多个编号），或输入 0 全部不录用：")
+            else:
+                print(f"\n  输入编号纳入后宫（空格分隔多个编号），或输入 0 全部不选：")
+
+            choice = input_prompt("请选择：").strip()
+            if choice and choice != "0":
+                selected = []
+                for part in choice.split():
+                    try:
+                        idx = int(part) - 1
+                        if 0 <= idx < len(candidates):
+                            selected.append(candidates[idx])
+                    except ValueError:
+                        pass
+
+                for c in selected:
+                    cid = db.insert_character(c)
+                    c.id = cid
+                    if mid_event["type"] == "exam":
+                        print_success(f"✓ 录用{c.name}，授{c.title}（品{c.rank}）")
+                        db.add_global_fact(GlobalFact(
+                            id=0, round_number=engine.get_state().current_round,
+                            description=f"皇帝录用新科进士{c.name}，授{c.title}。",
+                        ))
+                    else:
+                        c.role = CharacterRole.CONSORT
+                        c.title = c.title or "常在"
+                        c.rank = 0
+                        c.is_central_official = False
+                        db.update_character(c)
+                        print_success(f"✓ {c.name}纳入后宫，封为{c.title}")
 
         has_urgent = round_info.get("has_urgent", False)
         if has_urgent:
@@ -421,10 +523,98 @@ def _check_game_over_after_phase(engine: GameEngine) -> bool:
 # ── 上朝 ─────────────────────────────────────────────────
 
 def run_morning_court(engine: GameEngine, simplified: bool = False):
-    """上朝环节"""
+    """上朝环节 —— AI 驱动的多轮朝堂对话"""
     print_header("上 朝")
-    if not simplified:
-        print("（太和殿，百官列立，钟鼓齐鸣……）\n")
+
+    if simplified:
+        _run_morning_court_simplified(engine)
+        return
+
+    # 尝试 AI 驱动
+    opening = engine.start_court_dialogue()
+
+    if opening is None:
+        # LLM 不可用，回退到旧模板流程
+        _run_morning_court_fallback(engine)
+        return
+
+    # 显示开幕叙事
+    print(f"\n{CYAN}{opening['dialogue']}{RESET}\n")
+
+    # 对话主循环
+    while True:
+        session = engine._get_court_session()
+        if session is None:
+            break
+
+        options = session.get("current_options", [])
+        if options:
+            print(f"\n{YELLOW}── 可选决策 ──{RESET}")
+            for i, opt in enumerate(options):
+                print(f"  [{i+1}] {opt}")
+            print(f"  [0] 自由发言")
+            print(f"  输入 /退朝 结束早朝")
+        else:
+            print(f"\n  输入 /退朝 结束早朝，或直接输入你想说的话：")
+
+        player_input = input_prompt("陛下请旨：").strip()
+
+        if player_input == "/退朝":
+            result = engine.end_court_dialogue()
+            print(f"\n── 退朝 ──")
+            decisions = result.get("decisions", [])
+            if decisions:
+                print(f"\n  {CYAN}【朝堂纪要】{RESET}")
+                for d in decisions:
+                    print(f"  ▸ {d}")
+                print(f"\n  {YELLOW}详细影响将在明日晨间密报中揭晓。{RESET}")
+            else:
+                print(f"  本朝共处理 {result.get('total_decisions', 0)} 项决议。")
+            break
+
+        if not player_input:
+            continue
+
+        # /查 命令：查看人物信息
+        if player_input.startswith("/查 "):
+            name = player_input[3:].strip()
+            found = engine.get_character_by_name(name)
+            if found:
+                threat_bar = "█" * min(int(found.threat_level_value / 10), 10)
+                print(f"\n  {YELLOW}【{found.display_name}】{RESET}")
+                print(f"  派系：{found.faction}  |  忠诚：{found.loyalty}  |  好感：{found.affection}")
+                print(f"  能力：{found.ability}  |  势力：{found.influence}  |  威胁：{found.threat_level_value:.0f} {threat_bar}")
+                if found.personality:
+                    print(f"  性格：{'、'.join(found.personality)}")
+            else:
+                print(f"\n  查无此人：「{name}」")
+            continue
+
+        # 记录皇帝发言
+        engine.log_phase_dialogue("court", None, "", player_input, "皇帝")
+
+        # 尝试数字选项
+        if options and player_input.isdigit():
+            idx = int(player_input) - 1
+            if 0 <= idx < len(options):
+                result = engine.select_court_option(idx)
+            elif player_input == "0":
+                continue  # 重新提示输入
+            else:
+                # 非选项数字，当作自由文本
+                result = engine.continue_court_dialogue(player_input)
+        else:
+            result = engine.continue_court_dialogue(player_input)
+
+        print(f"\n{CYAN}{result.get('dialogue', '')}{RESET}\n")
+
+        if result.get("effects_applied"):
+            pass  # 效果静默应用，不打断叙事流
+
+
+def _run_morning_court_fallback(engine: GameEngine):
+    """上朝回退模式 —— 使用旧模板流程（逐条奏报 + 1/2/3 选择）"""
+    print("（太和殿，百官列立，钟鼓齐鸣……）\n")
 
     # ── 里程碑事件决策（优先处理） ──
     milestone_info = engine.get_active_milestone_info()
@@ -502,6 +692,17 @@ def run_morning_court(engine: GameEngine, simplified: bool = False):
     print("—— 退朝 ——")
 
 
+def _run_morning_court_simplified(engine: GameEngine):
+    """简略模式：快速处理朝政"""
+    reports = engine.generate_court_reports()
+    if reports:
+        print(f"\n  今日共 {len(reports)} 件奏报，简略模式自动保守处理。")
+        for r in reports:
+            engine.resolve_court_decision(r["event"].id, "defer", "简略模式自动暂缓")
+    else:
+        print(f"\n  今日无大臣奏报。")
+
+
 # ── 御书房 ───────────────────────────────────────────────
 
 def run_imperial_study(engine: GameEngine, simplified: bool = False):
@@ -515,13 +716,36 @@ def run_imperial_study(engine: GameEngine, simplified: bool = False):
 
     options = engine.get_study_options()
 
+    # 0. 情报预算设置
+    treasury = engine.get_treasury()
+    current_budget = treasury.intelligence_budget if treasury else 0
+    print_subheader(f"—— 情报预算（当前：{current_budget}两/回合）——")
+    print("  密探系统需要经费支持。投入越多，密报越详细。")
+    print(f"  [1] 不投入（0两/回合）")
+    print(f"  [2] 少量投入（50两/回合）")
+    print(f"  [3] 正常投入（100两/回合）")
+    print(f"  [4] 大力投入（200两/回合）")
+    print(f"  [0] 保持当前（{current_budget}两/回合）")
+    budget_choice = input_prompt("请选择：").strip()
+    budget_map = {"1": 0, "2": 50, "3": 100, "4": 200}
+    if budget_choice in budget_map:
+        engine.set_intelligence_budget(budget_map[budget_choice])
+        print_success(f"情报预算已设为 {budget_map[budget_choice]} 两/回合。")
+    print()
+
     # 1. 处理待决事项
     deferred = options["deferred_events"]
     if deferred:
         print_subheader("—— 待决事项 ——")
         print(f"从上朝暂缓下来的 {len(deferred)} 件事项：\n")
         for i, e in enumerate(deferred):
-            print(f"  [{i+1}] {e.description}")
+            # 查找奏报人姓名
+            proposer_name = ""
+            if e.proposer_id:
+                proposer = engine.get_character(e.proposer_id)
+                if proposer:
+                    proposer_name = f"（{proposer.display_name} 奏报）"
+            print(f"  [{i+1}] {e.description} {proposer_name}")
         print(f"  [0] 暂不处理")
         print()
 
@@ -561,7 +785,7 @@ def run_imperial_study(engine: GameEngine, simplified: bool = False):
             print(f"  [{i+1}] [{m.urgency}] {m.description}")
 
         print(f"\n  精力剩余：{state.emperor_energy - state.energy_used_this_study}")
-        choice = input_prompt("输入要批阅的奏折编号（逗号分隔，如 1,3），或回车全部留中：").strip()
+        choice = input_prompt("输入要批阅的奏折编号（逗号分隔，如 1,3），或回车全部留中（暂不处理，搁置）：").strip()
 
         if choice:
             indices = [int(x.strip()) for x in choice.split(",") if x.strip().isdigit()]
@@ -569,7 +793,7 @@ def run_imperial_study(engine: GameEngine, simplified: bool = False):
                 if 1 <= idx <= len(memorials):
                     m = memorials[idx - 1]
                     if not engine.use_study_energy():
-                        print_error(f"精力不足，第{idx}份及其后奏折留中处理。")
+                        print_error(f"精力不足，第{idx}份及其后奏折留中（暂不处理）。")
                         break
                     decision = input_prompt(f"  [{m.urgency}] {m.description}\n  你的批示：")
                     m.player_decision = decision
@@ -581,9 +805,9 @@ def run_imperial_study(engine: GameEngine, simplified: bool = False):
                     )
                     conn.commit()
                     conn.close()
-            print_success("奏折处理完毕。未批阅的奏折已由内阁留中。")
+            print_success("奏折处理完毕。未批阅的奏折已由内阁留中（暂不处理，搁置）。")
         else:
-            print("所有奏折留中，由内阁大学士代为处理。")
+            print("所有奏折留中（暂不处理，搁置），由内阁大学士代为处理。")
 
     # 3. 召见人物
     remaining_energy = state.emperor_energy - state.energy_used_this_study
@@ -600,19 +824,187 @@ def run_imperial_study(engine: GameEngine, simplified: bool = False):
         if choice.isdigit() and 1 <= int(choice) <= len(summonable):
             if engine.use_study_energy():
                 c = summonable[int(choice) - 1]
-                print(f"\n你召见了{c.display_name}。")
-                print(f"  性格：{'、'.join(c.personality)}")
-                msg = input_prompt("你想说什么？（输入对话内容，或回车跳过）：")
-                if msg:
-                    state = engine.get_state()
-                    messages = build_summon_dialogue_prompt(c, state, msg)
-                    response = llm_generate_or_fallback(
-                        engine.llm_client, messages,
-                        fallback_text=f"（{c.name}微微躬身，似乎有所思，但未多言。）"
-                    )
-                    print(f"\n{CYAN}{c.name}：「{response}」{RESET}")
+
+                # ── 召见人物（AI 多轮对话）──
+                result = engine.start_summon_dialogue(c.id)
+                if result:
+                    print(f"\n{CYAN}{c.name}步入御书房，向你行礼。{RESET}")
+                    print(f"{CYAN}「{result['dialogue']}」{RESET}\n")
+
+                    while True:
+                        msg = input_prompt("你想说什么？（输入 /退下 结束召见）：").strip()
+                        if msg == "/退下":
+                            farewell = engine.end_summon_dialogue()
+                            if farewell.get("dialogue"):
+                                print(f"\n{CYAN}{c.name}：「{farewell['dialogue']}」{RESET}\n")
+                            break
+                        if not msg:
+                            continue
+                        # 记录皇帝发言（continue_summon 内部也会记录 AI 回应）
+                        engine.log_phase_dialogue("summon", c.id, c.name, msg, "皇帝")
+                        resp = engine.continue_summon_dialogue(msg)
+                        print(f"\n{CYAN}{c.name}：「{resp.get('dialogue', '')}」{RESET}\n")
+                else:
+                    # LLM 不可用，回退到旧的单轮对话
+                    print(f"\n你召见了{c.display_name}。")
+                    print(f"  性格：{'、'.join(c.personality)}")
+                    msg = input_prompt("你想说什么？（输入对话内容，或回车跳过）：")
+                    if msg:
+                        engine.log_phase_dialogue("summon", c.id, c.name, msg, "皇帝")
+                        state = engine.get_state()
+                        messages = build_summon_dialogue_prompt(c, state, msg)
+                        response = llm_generate_or_fallback(
+                            engine.llm_client, messages,
+                            fallback_text=f"（{c.name}微微躬身，似乎有所思，但未多言。）"
+                        )
+                        engine.log_phase_dialogue("summon", c.id, c.name, response, c.name)
+                        print(f"\n{CYAN}{c.name}：「{response}」{RESET}")
             else:
                 print_error("精力不足。")
+
+    # 3.4 人事任免
+    if remaining_energy > 0:
+        officials = engine.get_promotable_officials()
+        if officials:
+            print_subheader(f"—— 人事任免（剩余{remaining_energy}精力）——")
+            print(f"以下京官可晋升或贬黜（各消耗1精力）：\n")
+            for i, o in enumerate(officials[:15]):
+                faction_tag = f"[{o.faction}]" if o.faction else ""
+                print(f"  [{i+1:2d}] {o.display_name} {faction_tag} "
+                      f"品{o.rank} | 忠{o.loyalty} 好{o.affection} 能{o.ability} 势{o.influence}")
+            print(f"  操作：P<编号> 晋升 | D<编号> 贬黜 | 0 返回\n")
+
+            choice = input_prompt("请选择人事操作：").strip().upper()
+            if choice.startswith("P") and choice[1:].strip().isdigit():
+                idx = int(choice[1:].strip()) - 1
+                if 0 <= idx < len(officials):
+                    if engine.use_study_energy():
+                        result = engine.promote_character(officials[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice.startswith("D") and choice[1:].strip().isdigit():
+                idx = int(choice[1:].strip()) - 1
+                if 0 <= idx < len(officials):
+                    if engine.use_study_energy():
+                        result = engine.demote_character(officials[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice == "0":
+                pass
+
+    # 3.5 地方政务一览
+    if remaining_energy > 0:
+        regions = engine.get_regions()
+        if regions:
+            print_subheader(f"—— 地方政务一览 ——")
+            chars = engine.get_all_characters()
+            char_map = {c.id: c for c in chars}
+            for r in regions:
+                gov = char_map.get(r.governor_id)
+                mil = char_map.get(r.military_id)
+                gov_str = f"{gov.name}(能{gov.ability}忠{gov.loyalty})" if gov else "空缺"
+                mil_str = f"{mil.name}(能{mil.ability}忠{mil.loyalty})" if mil else "空缺"
+                sec_bar = "█" * (r.security_level // 10) + "░" * (10 - r.security_level // 10)
+                print(f"  {r.name:4s} | 税:{r.tax_contribution:6.0f}两 | "
+                      f"治安:{sec_bar} {r.security_level} | 繁荣:{r.prosperity}")
+                print(f"       文: {gov_str} | 武: {mil_str}")
+            print()
+
+    # 3.6 反制措施
+    if remaining_energy > 0:
+        targets = engine.get_countermeasure_targets()
+        if targets:
+            print_subheader("—— 反制措施 ——")
+            print(f"以下人物威胁较高，可采取反制（消耗1精力，剩余{remaining_energy}精力）：\n")
+            for i, t in enumerate(targets[:5]):
+                threat_bar = "█" * min(int(t.threat_level_value / 10), 10)
+                print(f"  [{i+1}] {t.display_name} [{t.faction}] "
+                      f"威胁:{t.threat_level_value:.0f} {threat_bar} "
+                      f"忠诚:{t.loyalty} 势力:{t.influence}")
+            print(f"  [G] 加强禁军 —— 拨银百两犒赏，禁军忠诚 +20")
+            print(f"  操作：S1-S5 监视 | D1-D5 明升暗降 | A1-A5 逮捕")
+            print(f"  [0] 不执行反制\n")
+
+            choice = input_prompt("请选择反制操作：").strip().upper()
+            if choice == "G":
+                if engine.use_study_energy():
+                    result = engine.execute_countermeasure("guard", 0)
+                    if result["success"]:
+                        print_success(f"✓ {result['message']}")
+                    else:
+                        print_error(result["message"])
+            elif choice.startswith("S") and choice[1:].isdigit():
+                idx = int(choice[1:]) - 1
+                if 0 <= idx < len(targets):
+                    if engine.use_study_energy():
+                        result = engine.execute_countermeasure("surveillance", targets[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice.startswith("D") and choice[1:].isdigit():
+                idx = int(choice[1:]) - 1
+                if 0 <= idx < len(targets):
+                    if engine.use_study_energy():
+                        result = engine.execute_countermeasure("demote", targets[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice.startswith("A") and choice[1:].isdigit():
+                idx = int(choice[1:]) - 1
+                if 0 <= idx < len(targets):
+                    if engine.use_study_energy():
+                        result = engine.execute_countermeasure("arrest", targets[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice == "0":
+                pass
+
+    # 3.7 后宫管理
+    if remaining_energy > 0:
+        harem = engine.get_harem_members()
+        if harem:
+            print_subheader(f"—— 后宫管理（剩余{remaining_energy}精力）——")
+            for i, h in enumerate(harem):
+                role_tag = "皇后" if h.role == CharacterRole.EMPRESS else \
+                           "太后" if h.role == CharacterRole.EMPRESS_DOWAGER else "妃嫔"
+                fav_tag = " ★得宠" if h.is_favored else ""
+                print(f"  [{i+1}] {h.name} | {role_tag} | {h.title}{fav_tag} "
+                      f"| 忠{h.loyalty} 好{h.affection} 势{h.influence}")
+            print(f"  操作：E<编号> 废后(仅皇后) | Q<编号> 立后(仅妃嫔) | N<编号> 纳妃 | 0 返回\n")
+
+            choice = input_prompt("请选择后宫操作：").strip().upper()
+            if choice.startswith("E") and choice[1:].strip().isdigit():
+                idx = int(choice[1:].strip()) - 1
+                if 0 <= idx < len(harem):
+                    if engine.use_study_energy():
+                        result = engine.depose_empress(harem[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice.startswith("Q") and choice[1:].strip().isdigit():
+                idx = int(choice[1:].strip()) - 1
+                if 0 <= idx < len(harem):
+                    if engine.use_study_energy():
+                        result = engine.install_empress(harem[idx].id)
+                        if result["success"]:
+                            print_success(f"✓ {result['message']}")
+                        else:
+                            print_error(result["message"])
+            elif choice.startswith("N") and choice[1:].strip().isdigit():
+                idx = int(choice[1:].strip()) - 1
+                if 0 <= idx < len(harem):
+                    print_error("纳妃操作针对已有宫中人物无效。请使用「召见」功能。")
+            elif choice == "0":
+                pass
 
     # 4. 子嗣事务
     children = engine.get_all_children()
@@ -760,14 +1152,38 @@ def run_dining(engine: GameEngine, simplified: bool = False):
             result = engine.process_dining(c.id)
             print()
             print(f"你与{c.display_name}共进晚膳。")
-            # LLM 生成用餐对话
+            # LLM 生成用餐开场对话
             messages = build_dining_dialogue_prompt(c, engine.get_state())
             dialogue = llm_generate_or_fallback(
                 engine.llm_client, messages,
-                fallback_text=""
+                fallback_text=f"{c.name}微笑入座，与你共进晚膳。"
             )
-            if dialogue:
-                print(f"\n{CYAN}{c.name}：「{dialogue}」{RESET}\n")
+            engine.log_phase_dialogue("dining", c.id, c.name, dialogue, c.name)
+            print(f"\n{CYAN}{c.name}：「{dialogue}」{RESET}\n")
+
+            # 用膳多轮对话循环
+            dining_messages = list(messages) + [
+                {"role": "assistant", "content": dialogue}
+            ] if dialogue else list(messages)
+            while True:
+                msg = input_prompt("你想说些什么？（输入 /用膳完毕 结束）：").strip()
+                if msg == "/用膳完毕":
+                    print("你放下碗筷，这顿膳就到这里了。")
+                    break
+                if not msg:
+                    continue
+                # 记录皇帝发言
+                engine.log_phase_dialogue("dining", c.id, c.name, msg, "皇帝")
+                # 构建继续对话的 messages
+                dining_messages.append({"role": "user", "content": msg})
+                reply = llm_generate_or_fallback(
+                    engine.llm_client, dining_messages,
+                    fallback_text=f"{c.name}微微一笑，没有多言。"
+                )
+                engine.log_phase_dialogue("dining", c.id, c.name, reply, c.name)
+                print(f"\n{CYAN}{c.name}：「{reply}」{RESET}\n")
+                dining_messages.append({"role": "assistant", "content": reply})
+
             print_subheader("效果：")
             for effect in result["effects"]:
                 print(f"  · {effect}")
@@ -808,10 +1224,10 @@ def run_sleeping(engine: GameEngine, simplified: bool = False):
             messages = build_solo_reflection_prompt(state, characters)
             soliloquy = llm_generate_or_fallback(
                 engine.llm_client, messages,
-                fallback_text=""
+                fallback_text="夜色深沉，万籁俱寂。你独自躺在龙床上，思绪万千。"
             )
-            if soliloquy:
-                print(f"\n{CYAN}{soliloquy}{RESET}\n")
+            engine.log_phase_dialogue("sleeping", None, "", soliloquy, "皇帝")
+            print(f"\n{CYAN}{soliloquy}{RESET}\n")
             print_success(f"精力值 +1")
             break
         if choice.isdigit() and 1 <= int(choice) <= len(options):
@@ -825,10 +1241,10 @@ def run_sleeping(engine: GameEngine, simplified: bool = False):
                 messages = build_sleeping_dialogue_prompt(c, engine.get_state())
                 bed_dialogue = llm_generate_or_fallback(
                     engine.llm_client, messages,
-                    fallback_text=""
+                    fallback_text=f"夜色已深，{c.name}在你身边安静地躺下。"
                 )
-                if bed_dialogue:
-                    print(f"\n{CYAN}{c.name}：「{bed_dialogue}」{RESET}\n")
+                engine.log_phase_dialogue("sleeping", c.id, c.name, bed_dialogue, c.name)
+                print(f"\n{CYAN}{c.name}：「{bed_dialogue}」{RESET}\n")
                 print_subheader("效果：")
                 for effect in result["effects"]:
                     if "有孕" in effect:
